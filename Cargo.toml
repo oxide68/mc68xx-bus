@@ -1,0 +1,8 @@
+[package]
+name = "mc6809-bus"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# The required peek and pin APIs currently come from oxide68's local core patch.
+mc6809-core = "0.4"
