@@ -1184,3 +1184,45 @@ fn fault_guard_suppresses_command_latch_read_after_aliased_device_rejects_high_b
     assert_eq!(map.device(aliased).reads, 0);
     assert_eq!(map.device(command_latch).reads, 0);
 }
+
+#[test]
+fn devices_disjoint_mut_borrows_distinct_devices_in_requested_order() {
+    let mut builder = MemoryMapBuilder::new();
+    let first = builder.io(0x2000..=0x2000, Device::default()).unwrap();
+    let second = builder.io(0x2001..=0x2001, Device::default()).unwrap();
+    let third = builder.io(0x2002..=0x2002, Device::default()).unwrap();
+    let mut map = builder.build();
+
+    let [] = map.devices_disjoint_mut([]);
+
+    // Request in non-ascending order to verify the returned borrows match `ids`.
+    let [c, a, b] = map.devices_disjoint_mut([third, first, second]);
+    a.write(0, 0x11);
+    b.write(0, 0x22);
+    c.write(0, 0x33);
+
+    assert_eq!(map.peek(0x2000), 0x11);
+    assert_eq!(map.peek(0x2001), 0x22);
+    assert_eq!(map.peek(0x2002), 0x33);
+}
+
+#[test]
+#[should_panic(expected = "DeviceId is out of bounds for this MemoryMap")]
+fn devices_disjoint_mut_panics_on_out_of_bounds_handle() {
+    let mut builder = MemoryMapBuilder::<()>::new();
+    let valid = builder.io(0x2000..=0x2000, ()).unwrap();
+    let mut map = builder.build();
+    let mut other = MemoryMapBuilder::<()>::new();
+    other.io(0..=0, ()).unwrap();
+    let out_of_bounds = other.io(1..=1, ()).unwrap();
+    let _ = map.devices_disjoint_mut([valid, out_of_bounds]);
+}
+
+#[test]
+#[should_panic(expected = "DeviceId appears more than once in devices_disjoint_mut")]
+fn devices_disjoint_mut_panics_on_duplicate_handle() {
+    let mut builder = MemoryMapBuilder::<()>::new();
+    let dev = builder.io(0x2000..=0x2000, ()).unwrap();
+    let mut map = builder.build();
+    let _ = map.devices_disjoint_mut([dev, dev]);
+}

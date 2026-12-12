@@ -226,6 +226,23 @@ impl<D: IoDevice> MemoryMap<D> {
             .expect("DeviceId is out of bounds for this MemoryMap")
     }
 
+    /// Mutably borrow multiple distinct mapped devices in the requested order
+    /// while preserving each device's build-time tick participation.
+    ///
+    /// Panics if any handle index is out of bounds or appears more than once.
+    pub fn devices_disjoint_mut<const N: usize>(&mut self, ids: [DeviceId; N]) -> [&mut D; N] {
+        let indices = ids.map(|id| usize::from(id.0));
+        match self.devices.get_disjoint_mut(indices) {
+            Ok(devices) => devices,
+            Err(std::slice::GetDisjointMutError::IndexOutOfBounds) => {
+                panic!("DeviceId is out of bounds for this MemoryMap")
+            }
+            Err(std::slice::GetDisjointMutError::OverlappingIndices) => {
+                panic!("DeviceId appears more than once in devices_disjoint_mut")
+            }
+        }
+    }
+
     /// Restore initial banks, clear switch latches, and reset every device.
     ///
     /// RAM contents are preserved.
