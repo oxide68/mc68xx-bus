@@ -24,7 +24,7 @@ mod map;
 mod rom;
 
 pub use builder::MemoryMapBuilder;
-pub use device::{DeviceId, IoDevice};
+pub use device::{DeviceFault, DeviceId, IoDevice};
 pub use error::BusError;
-pub use map::{MemoryMap, RamId};
+pub use map::{BusAccess, BusFault, BusFaultKind, FaultGuard, MemoryMap, RamId};
 pub use rom::{BankId, BankSwitchConfig, RomId, RomImage};

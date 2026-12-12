@@ -7,6 +7,17 @@ use mc6809_core::BusSignals;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceId(pub(crate) u16);
 
+/// Reason a peripheral rejected a guarded bus access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceFault {
+    /// A read targeted a write-only register or port.
+    WriteOnly,
+    /// A write targeted a read-only register or port.
+    ReadOnly,
+    /// The device rejected the access for a device-specific reason.
+    Rejected,
+}
+
 /// A memory-mapped peripheral with register offsets relative to its mapped start.
 pub trait IoDevice {
     /// Read a register, applying any device side effects.
@@ -17,6 +28,25 @@ pub trait IoDevice {
 
     /// Write a register.
     fn write(&mut self, offset: u16, value: u8);
+
+    /// Read a register during a guarded bus access.
+    ///
+    /// Implementations that reject an access should return `Err(...)` before
+    /// applying normal read side effects. By default this delegates to
+    /// [`IoDevice::read`] and succeeds.
+    fn read_checked(&mut self, offset: u16) -> Result<u8, DeviceFault> {
+        Ok(self.read(offset))
+    }
+
+    /// Write a register during a guarded bus access.
+    ///
+    /// Implementations that reject an access should return `Err(...)` before
+    /// applying normal write side effects. By default this delegates to
+    /// [`IoDevice::write`] and succeeds.
+    fn write_checked(&mut self, offset: u16, value: u8) -> Result<(), DeviceFault> {
+        self.write(offset, value);
+        Ok(())
+    }
 
     /// Reset the device during a board reset.
     fn reset(&mut self) {}
@@ -61,6 +91,14 @@ impl<T: IoDevice + ?Sized> IoDevice for Box<T> {
 
     fn write(&mut self, offset: u16, value: u8) {
         (**self).write(offset, value)
+    }
+
+    fn read_checked(&mut self, offset: u16) -> Result<u8, DeviceFault> {
+        (**self).read_checked(offset)
+    }
+
+    fn write_checked(&mut self, offset: u16, value: u8) -> Result<(), DeviceFault> {
+        (**self).write_checked(offset, value)
     }
 
     fn reset(&mut self) {

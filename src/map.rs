@@ -3,7 +3,7 @@ use std::fmt;
 use mc6809_core::{BusSignals, Clocked, Memory};
 
 use crate::{
-    BankId, DeviceId, IoDevice, RomId, RomImage,
+    BankId, DeviceFault, DeviceId, IoDevice, RomId, RomImage,
     rom::{BankSwitchState, BankedRom, FixedRomView},
 };
 
@@ -248,6 +248,22 @@ impl<D: IoDevice> MemoryMap<D> {
         }
     }
 
+    /// Wrap this map in a step-scoped [`FaultGuard`] that latches the first bus
+    /// fault and suppresses all remaining bus effects until the guard is consumed.
+    ///
+    /// Guarded accesses invoke [`IoDevice::read_checked`] and
+    /// [`IoDevice::write_checked`], classify unmapped addresses, and reject
+    /// reads from write-only bank-switch latches. Writes to built-in ROM regions
+    /// remain ignored no-ops unless [`FaultGuard::fault_on_rom_writes`] is
+    /// enabled.
+    pub fn fault_guard(&mut self) -> FaultGuard<'_, D> {
+        FaultGuard {
+            map: self,
+            fault: None,
+            fault_on_rom_writes: false,
+        }
+    }
+
     /// Read a byte from `addr`, returning `None` if `addr` is unmapped.
     ///
     /// Mapped reads apply device side effects. Reading a write-only bank-switch
@@ -364,5 +380,153 @@ impl<D: IoDevice> Clocked for MemoryMap<D> {
             signals |= self.devices[index].tick(cycles);
         }
         signals
+    }
+}
+
+/// Direction and write payload of a bus access that triggered a fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusAccess {
+    Read,
+    Write(u8),
+}
+
+/// Classification of a fault latched by [`FaultGuard`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusFaultKind {
+    /// The CPU accessed an unmapped address.
+    Unmapped,
+    /// A read targeted a write-only built-in region (such as a write-only bank-switch latch).
+    WriteOnly,
+    /// A write targeted a read-only built-in ROM region with `fault_on_rom_writes` enabled.
+    ReadOnly,
+    /// A mapped I/O device rejected the access.
+    Device { id: DeviceId, fault: DeviceFault },
+}
+
+/// First bus fault latched during a guarded execution scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusFault {
+    pub addr: u16,
+    pub access: BusAccess,
+    pub kind: BusFaultKind,
+}
+
+/// Step-scoped [`Memory`] wrapper that latches the first bus fault and suppresses
+/// all subsequent bus effects until consumed via [`FaultGuard::into_fault`].
+pub struct FaultGuard<'a, D: IoDevice = Box<dyn IoDevice>> {
+    map: &'a mut MemoryMap<D>,
+    fault: Option<BusFault>,
+    fault_on_rom_writes: bool,
+}
+
+impl<D: IoDevice> fmt::Debug for FaultGuard<'_, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FaultGuard")
+            .field("fault", &self.fault)
+            .field("fault_on_rom_writes", &self.fault_on_rom_writes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D: IoDevice> FaultGuard<'_, D> {
+    /// Configure whether writes to built-in fixed and banked ROM regions latch
+    /// [`BusFaultKind::ReadOnly`].
+    ///
+    /// Defaults to `false` (ROM writes are ignored no-ops).
+    pub fn fault_on_rom_writes(mut self, enabled: bool) -> Self {
+        self.fault_on_rom_writes = enabled;
+        self
+    }
+
+    /// Inspect the first latched fault, if any, without ending the guard.
+    pub fn fault(&self) -> Option<BusFault> {
+        self.fault
+    }
+
+    /// Consume the guard and return the first latched fault, if any.
+    pub fn into_fault(self) -> Option<BusFault> {
+        self.fault
+    }
+
+    fn latch(&mut self, addr: u16, access: BusAccess, kind: BusFaultKind) {
+        if self.fault.is_none() {
+            self.fault = Some(BusFault { addr, access, kind });
+        }
+    }
+}
+
+impl<D: IoDevice> Memory for FaultGuard<'_, D> {
+    #[inline]
+    fn read(&mut self, addr: u16) -> u8 {
+        if self.fault.is_some() {
+            return self.map.open_bus;
+        }
+        let Some(mapping) = self.map.mapping(addr) else {
+            self.latch(addr, BusAccess::Read, BusFaultKind::Unmapped);
+            return self.map.open_bus;
+        };
+        let offset = addr.wrapping_sub(mapping.start);
+        match mapping.kind {
+            RegionKind::BankSwitch(index) => {
+                let switch = self.map.bank_switches[usize::from(index)];
+                if switch.config.readable {
+                    switch.latch
+                } else {
+                    self.latch(addr, BusAccess::Read, BusFaultKind::WriteOnly);
+                    self.map.open_bus
+                }
+            }
+            RegionKind::Io(id) => match self.map.devices[usize::from(id.0)].read_checked(offset) {
+                Ok(value) => value,
+                Err(fault) => {
+                    self.latch(addr, BusAccess::Read, BusFaultKind::Device { id, fault });
+                    self.map.open_bus
+                }
+            },
+            kind => self.map.peek_mapped(kind, offset),
+        }
+    }
+
+    #[inline]
+    fn peek(&self, addr: u16) -> u8 {
+        self.map.peek(addr)
+    }
+
+    #[inline]
+    fn write(&mut self, addr: u16, value: u8) {
+        if self.fault.is_some() {
+            return;
+        }
+        let Some(mapping) = self.map.mapping(addr) else {
+            self.latch(addr, BusAccess::Write(value), BusFaultKind::Unmapped);
+            return;
+        };
+        let offset = addr.wrapping_sub(mapping.start);
+        match mapping.kind {
+            RegionKind::Ram(id) => {
+                self.map.rams[usize::from(id.0)][usize::from(offset)] = value;
+            }
+            RegionKind::BankSwitch(index) => {
+                let switch = &mut self.map.bank_switches[usize::from(index)];
+                switch.latch = value & switch.config.mask;
+                let bank = usize::from(switch.latch >> switch.config.shift);
+                self.map.banked_roms[usize::from(switch.bank.0)].set_bank(bank);
+            }
+            RegionKind::Io(id) => {
+                if let Err(fault) = self.map.devices[usize::from(id.0)].write_checked(offset, value)
+                {
+                    self.latch(
+                        addr,
+                        BusAccess::Write(value),
+                        BusFaultKind::Device { id, fault },
+                    );
+                }
+            }
+            RegionKind::FixedRom(_) | RegionKind::BankedRom(_) => {
+                if self.fault_on_rom_writes {
+                    self.latch(addr, BusAccess::Write(value), BusFaultKind::ReadOnly);
+                }
+            }
+        }
     }
 }

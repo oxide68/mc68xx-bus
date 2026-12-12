@@ -1,6 +1,6 @@
 use mc6809_bus::{
-    BankId, BankSwitchConfig, BusError, DeviceId, IoDevice, MemoryMap, MemoryMapBuilder, RamId,
-    RomId, RomImage,
+    BankId, BankSwitchConfig, BusAccess, BusError, BusFault, BusFaultKind, DeviceFault, DeviceId,
+    IoDevice, MemoryMap, MemoryMapBuilder, RamId, RomId, RomImage,
 };
 use mc6809_core::{BusSignals, Clocked, Cpu, Memory};
 
@@ -814,4 +814,373 @@ fn ram_mut_panics_on_out_of_bounds_handle() {
     MemoryMapBuilder::<()>::new()
         .build()
         .ram_mut(foreign_ram_id());
+}
+
+#[derive(Default)]
+struct StrictDevice {
+    reads: usize,
+    writes: usize,
+    value: u8,
+    last_rejected_offset: Option<u16>,
+}
+
+impl IoDevice for StrictDevice {
+    fn read(&mut self, _offset: u16) -> u8 {
+        self.reads += 1;
+        self.value
+    }
+
+    fn peek(&self, _offset: u16) -> u8 {
+        self.value
+    }
+
+    fn write(&mut self, _offset: u16, value: u8) {
+        self.writes += 1;
+        self.value = value;
+    }
+
+    fn read_checked(&mut self, offset: u16) -> Result<u8, DeviceFault> {
+        match offset {
+            0 => Ok(self.read(offset)),
+            1 => Err(DeviceFault::WriteOnly),
+            _ => {
+                self.last_rejected_offset = Some(offset);
+                Err(DeviceFault::Rejected)
+            }
+        }
+    }
+
+    fn write_checked(&mut self, offset: u16, value: u8) -> Result<(), DeviceFault> {
+        match offset {
+            0 => Err(DeviceFault::ReadOnly),
+            1 => {
+                self.write(offset, value);
+                Ok(())
+            }
+            _ => {
+                self.last_rejected_offset = Some(offset);
+                Err(DeviceFault::Rejected)
+            }
+        }
+    }
+}
+
+#[test]
+fn fault_guard_latches_first_fault_and_suppresses_later_effects() {
+    let mut builder = MemoryMapBuilder::new();
+    builder.open_bus(0xE7);
+    let ram = builder.ram_with_id(0x0000..=0x0003).unwrap();
+    let bank = builder
+        .banked_rom(0x4000..=0x4000, RomImage::from_bytes([0x11, 0x22]), 1)
+        .unwrap();
+    builder
+        .bank_switch_at(0x3FFC, bank, BankSwitchConfig::read_write(0x01))
+        .unwrap();
+    let dev = builder.io(0x2000..=0x2000, Device::default()).unwrap();
+    let mut map = builder.build();
+
+    // Unmapped read latches first fault and suppresses subsequent RAM, bank, and device effects.
+    {
+        let mut bus = map.fault_guard();
+        assert_eq!(bus.fault(), None);
+        assert_eq!(bus.read(0x5000), 0xE7);
+        let expected = Some(BusFault {
+            addr: 0x5000,
+            access: BusAccess::Read,
+            kind: BusFaultKind::Unmapped,
+        });
+        assert_eq!(bus.fault(), expected);
+
+        // Subsequent operations are suppressed and do not overwrite the first fault.
+        bus.write(0x0000, 0xAA);
+        bus.write(0x3FFC, 1);
+        bus.write(0x2000, 0xBB);
+        assert_eq!(bus.read(0x2000), 0xE7);
+        assert_eq!(bus.read(0x5001), 0xE7);
+        bus.write(0x5002, 0xCC);
+        // Peek remains side-effect-free and still inspects the underlying map.
+        assert_eq!(bus.peek(0x4000), 0x11);
+        assert_eq!(bus.into_fault(), expected);
+    }
+
+    assert_eq!(map.ram(ram), &[0, 0, 0, 0]);
+    assert_eq!(map.active_bank(bank), 0);
+    assert_eq!(map.device(dev).reads, 0);
+    assert_eq!(map.device(dev).last_write, None);
+
+    // Unmapped write captures the attempted write value.
+    let mut bus = map.fault_guard();
+    bus.write(0x6000, 0x5A);
+    bus.write(0x0001, 0xFF);
+    assert_eq!(
+        bus.into_fault(),
+        Some(BusFault {
+            addr: 0x6000,
+            access: BusAccess::Write(0x5A),
+            kind: BusFaultKind::Unmapped,
+        })
+    );
+    assert_eq!(map.ram(ram)[1], 0);
+}
+
+#[test]
+fn fault_guard_enforces_builtin_permissions_and_preserves_unguarded_contract() {
+    let mut builder = MemoryMapBuilder::<()>::new();
+    builder.open_bus(0xEE);
+    builder
+        .fixed_rom(0x8000..=0x8000, RomImage::from_bytes([0x42]))
+        .unwrap();
+    let bank = builder
+        .banked_rom(0x4000..=0x4000, RomImage::from_bytes([0x11, 0x22]), 1)
+        .unwrap();
+    builder
+        .bank_switch_at(0x3FFC, bank, BankSwitchConfig::write_only(0x01))
+        .unwrap()
+        .bank_switch_at(0x3FFD, bank, BankSwitchConfig::read_write(0x01))
+        .unwrap();
+    let mut map = builder.build();
+
+    // Unguarded read of write-only latch still returns open_bus / Some(open_bus).
+    assert_eq!(map.read(0x3FFC), 0xEE);
+    assert_eq!(map.try_read(0x3FFC), Some(0xEE));
+
+    // Guarded read of write-only latch faults as WriteOnly.
+    {
+        let mut bus = map.fault_guard();
+        assert_eq!(bus.read(0x3FFC), 0xEE);
+        assert_eq!(
+            bus.into_fault(),
+            Some(BusFault {
+                addr: 0x3FFC,
+                access: BusAccess::Read,
+                kind: BusFaultKind::WriteOnly,
+            })
+        );
+    }
+
+    // Guarded write to bank switch and read of readable latch succeed.
+    {
+        let mut bus = map.fault_guard();
+        bus.write(0x3FFD, 1);
+        assert_eq!(bus.read(0x3FFD), 1);
+        assert_eq!(bus.read(0x4000), 0x22);
+        // ROM writes are ignored by default even in guarded mode.
+        bus.write(0x8000, 0x99);
+        bus.write(0x4000, 0x99);
+        assert_eq!(bus.into_fault(), None);
+    }
+
+    // Opting in to fault_on_rom_writes catches both fixed and banked ROM writes.
+    {
+        let mut bus = map.fault_guard().fault_on_rom_writes(true);
+        bus.write(0x8000, 0x77);
+        assert_eq!(
+            bus.into_fault(),
+            Some(BusFault {
+                addr: 0x8000,
+                access: BusAccess::Write(0x77),
+                kind: BusFaultKind::ReadOnly,
+            })
+        );
+    }
+    {
+        let mut bus = map.fault_guard().fault_on_rom_writes(true);
+        bus.write(0x4000, 0x88);
+        assert_eq!(
+            bus.into_fault(),
+            Some(BusFault {
+                addr: 0x4000,
+                access: BusAccess::Write(0x88),
+                kind: BusFaultKind::ReadOnly,
+            })
+        );
+    }
+}
+
+#[test]
+fn fault_guard_reports_device_faults_and_forwards_through_boxed_devices() {
+    // Static dispatch: device faults carry DeviceId and do not apply side effects.
+    let mut builder = MemoryMapBuilder::new();
+    builder.open_bus(0xFF);
+    let dev = builder
+        .io(0x2000..=0x2002, StrictDevice::default())
+        .unwrap();
+    let mut map = builder.build();
+
+    {
+        let mut bus = map.fault_guard();
+        bus.write(0x2001, 0x34);
+        assert_eq!(bus.read(0x2000), 0x34);
+        assert_eq!(bus.into_fault(), None);
+    }
+    assert_eq!(map.device(dev).reads, 1);
+    assert_eq!(map.device(dev).writes, 1);
+
+    // Reading write-only offset 1 faults without incrementing `reads`.
+    {
+        let mut bus = map.fault_guard();
+        assert_eq!(bus.read(0x2001), 0xFF);
+        assert_eq!(
+            bus.into_fault(),
+            Some(BusFault {
+                addr: 0x2001,
+                access: BusAccess::Read,
+                kind: BusFaultKind::Device {
+                    id: dev,
+                    fault: DeviceFault::WriteOnly,
+                },
+            })
+        );
+    }
+    assert_eq!(map.device(dev).reads, 1);
+
+    // Writing read-only offset 0 faults without incrementing `writes`.
+    {
+        let mut bus = map.fault_guard();
+        bus.write(0x2000, 0x99);
+        assert_eq!(
+            bus.into_fault(),
+            Some(BusFault {
+                addr: 0x2000,
+                access: BusAccess::Write(0x99),
+                kind: BusFaultKind::Device {
+                    id: dev,
+                    fault: DeviceFault::ReadOnly,
+                },
+            })
+        );
+    }
+    assert_eq!(map.device(dev).writes, 1);
+
+    // Device-specific rejection lets the device record typed state for post-step recovery.
+    {
+        let mut bus = map.fault_guard();
+        assert_eq!(bus.read(0x2002), 0xFF);
+        assert_eq!(
+            bus.into_fault(),
+            Some(BusFault {
+                addr: 0x2002,
+                access: BusAccess::Read,
+                kind: BusFaultKind::Device {
+                    id: dev,
+                    fault: DeviceFault::Rejected,
+                },
+            })
+        );
+    }
+    assert_eq!(map.device(dev).last_rejected_offset, Some(2));
+
+    // Boxed dispatch: `IoDevice for Box<T>` must forward both checked hooks.
+    let mut boxed_builder = MemoryMapBuilder::new();
+    let boxed_id = boxed_builder
+        .io_boxed(0x2000..=0x2002, StrictDevice::default())
+        .unwrap();
+    let mut boxed_map: MemoryMap = boxed_builder.build();
+    {
+        let mut bus = boxed_map.fault_guard();
+        assert_eq!(bus.read(0x2001), 0xFF);
+        assert_eq!(
+            bus.into_fault(),
+            Some(BusFault {
+                addr: 0x2001,
+                access: BusAccess::Read,
+                kind: BusFaultKind::Device {
+                    id: boxed_id,
+                    fault: DeviceFault::WriteOnly,
+                },
+            })
+        );
+    }
+    {
+        let mut bus = boxed_map.fault_guard();
+        bus.write(0x2000, 0x12);
+        assert_eq!(
+            bus.into_fault(),
+            Some(BusFault {
+                addr: 0x2000,
+                access: BusAccess::Write(0x12),
+                kind: BusFaultKind::Device {
+                    id: boxed_id,
+                    fault: DeviceFault::ReadOnly,
+                },
+            })
+        );
+    }
+}
+
+#[test]
+fn fault_guard_suppresses_remaining_bus_effects_mid_cpu_step() {
+    let mut builder = MemoryMapBuilder::<()>::new();
+    // $0000 is RAM; $FFFF is unmapped. `STD $FFFF` writes A to $FFFF (faults)
+    // and then attempts to write B to $0000, which must be suppressed.
+    let ram = builder.ram_with_id(0x0000..=0x0001).unwrap();
+    builder
+        .fixed_rom(0x1000..=0x1002, RomImage::from_bytes([0xFD, 0xFF, 0xFF])) // STD $FFFF
+        .unwrap();
+    let mut map = builder.build();
+    let mut cpu = Cpu::new();
+    cpu.registers_mut().pc = 0x1000;
+    cpu.registers_mut().set_a(0x12);
+    cpu.registers_mut().set_b(0x34);
+
+    let mut bus = map.fault_guard();
+    let cycles = cpu.step(&mut bus);
+    let fault = bus.into_fault();
+
+    assert_eq!(cycles, 6);
+    assert_eq!(
+        fault,
+        Some(BusFault {
+            addr: 0xFFFF,
+            access: BusAccess::Write(0x12),
+            kind: BusFaultKind::Unmapped,
+        })
+    );
+    assert_eq!(map.ram(ram), &[0x00, 0x00]);
+}
+
+#[test]
+fn fault_guard_suppresses_command_latch_read_after_aliased_device_rejects_high_byte() {
+    let mut builder = MemoryMapBuilder::new();
+    builder.open_bus(0xFF);
+    builder
+        .fixed_rom(0x1000..=0x1002, RomImage::from_bytes([0xFC, 0x2F, 0xFF])) // LDD $2FFF
+        .unwrap();
+    // Primary mapping at $2000 (offset 0), aliased at $2FFF with offset 1 (write-only).
+    let aliased = builder
+        .io(0x2000..=0x2000, StrictDevice::default())
+        .unwrap();
+    builder.io_alias(0x2FFF..=0x2FFF, aliased, 1).unwrap();
+    // Command latch at $3000 (offset 0, readable with side effect incrementing `reads`).
+    let command_latch = builder
+        .io(
+            0x3000..=0x3000,
+            StrictDevice {
+                value: 0x5A,
+                ..StrictDevice::default()
+            },
+        )
+        .unwrap();
+    let mut map = builder.build();
+    let mut cpu = Cpu::new();
+    cpu.registers_mut().pc = 0x1000;
+
+    let mut bus = map.fault_guard();
+    let cycles = cpu.step(&mut bus);
+    let fault = bus.into_fault();
+
+    assert_eq!(cycles, 6);
+    assert_eq!(
+        fault,
+        Some(BusFault {
+            addr: 0x2FFF,
+            access: BusAccess::Read,
+            kind: BusFaultKind::Device {
+                id: aliased,
+                fault: DeviceFault::WriteOnly,
+            },
+        })
+    );
+    assert_eq!(map.device(aliased).reads, 0);
+    assert_eq!(map.device(command_latch).reads, 0);
 }
