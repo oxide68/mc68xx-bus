@@ -42,6 +42,13 @@ impl From<Vec<u8>> for RomImage {
     }
 }
 
+/// Index of a ROM image in the map built by the originating builder.
+///
+/// Using this handle with a different map addresses that map's ROM image at the
+/// same index, or panics if the index is out of bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RomId(pub(crate) usize);
+
 /// Index of a banked ROM in the map built by the originating builder.
 ///
 /// Using this handle with a different map addresses that map's ROM at the
@@ -78,25 +85,28 @@ impl BankSwitchConfig {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+pub(crate) struct FixedRomView {
+    pub rom: RomId,
+    pub base_offset: usize,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct BankedRom {
-    pub image: RomImage,
+    pub rom: RomId,
     pub bank_size: usize,
+    pub bank_count: usize,
     pub initial_bank: usize,
     pub active_bank: usize,
 }
 
 impl BankedRom {
-    pub fn bank_count(&self) -> usize {
-        self.image.len() / self.bank_size
-    }
-
     pub fn set_bank(&mut self, bank: usize) {
-        self.active_bank = bank % self.bank_count();
+        self.active_bank = bank % self.bank_count;
     }
 
-    pub fn read(&self, offset: u16) -> u8 {
-        self.image.as_slice()[self.active_bank * self.bank_size + usize::from(offset)]
+    pub fn byte_offset(&self, offset: u16) -> usize {
+        self.active_bank * self.bank_size + usize::from(offset)
     }
 }
 

@@ -1,6 +1,6 @@
 use mc6809_bus::{
     BankId, BankSwitchConfig, BusError, DeviceId, IoDevice, MemoryMap, MemoryMapBuilder, RamId,
-    RomImage,
+    RomId, RomImage,
 };
 use mc6809_core::{BusSignals, Clocked, Cpu, Memory};
 
@@ -185,6 +185,8 @@ fn empty_ranges_are_rejected_eagerly_by_every_mapping_method() {
     let bank = builder
         .banked_rom(0..=0, RomImage::from_bytes([0x77]), 1)
         .unwrap();
+    let rom_id = builder.rom(RomImage::from_bytes([0x55]));
+    let dev = builder.io(0x10..=0x10, ()).unwrap();
     let mut exhausted = u16::MAX..=u16::MAX;
     assert_eq!(exhausted.next(), Some(u16::MAX));
 
@@ -198,6 +200,9 @@ fn empty_ranges_are_rejected_eagerly_by_every_mapping_method() {
         };
         is_invalid(builder.ram(range.clone()).err());
         is_invalid(builder.ram_with_id(range.clone()).err());
+        is_invalid(builder.fixed_rom_view(range.clone(), rom_id, 0).err());
+        is_invalid(builder.banked_rom_view(range.clone(), rom_id, 1).err());
+        is_invalid(builder.io_alias(range.clone(), dev, 0).err());
         is_invalid(
             builder
                 .fixed_rom(range.clone(), RomImage::from_bytes([]))
@@ -549,6 +554,202 @@ fn ram_handles_expose_backing_slices_for_host_access() {
 
 fn foreign_ram_id() -> RamId {
     MemoryMapBuilder::<()>::new().ram_with_id(0..=0).unwrap()
+}
+
+fn foreign_rom_id() -> RomId {
+    MemoryMapBuilder::<()>::new().rom(RomImage::from_bytes([0xAB]))
+}
+
+#[test]
+fn io_alias_shares_one_device_across_ranges_with_offsets() {
+    let mut builder = MemoryMapBuilder::new();
+    let dev = builder
+        .io(
+            0x3FBC..=0x3FBF,
+            Device {
+                active: true,
+                clocked: true,
+                pins: BusSignals::IRQ,
+                ..Device::default()
+            },
+        )
+        .unwrap();
+    // Mirror the same 4 registers at offset 0.
+    builder.io_alias(0x3FC0..=0x3FC3, dev, 0).unwrap();
+    // Window where base_offset > start (exercises wrapping_sub) and spans a page boundary.
+    builder.io_alias(0x00FE..=0x0101, dev, 0x1000).unwrap();
+    // Full-page aliased window.
+    builder.io_alias(0x9000..=0x90FF, dev, 0x2000).unwrap();
+    // Maximum valid u16 offset on a 1-byte window.
+    builder.io_alias(0xA000..=0xA000, dev, u16::MAX).unwrap();
+
+    // Reject unknown DeviceId and overflowing offsets without corrupting the builder.
+    let foreign_dev = MemoryMapBuilder::<Device>::new()
+        .io(0..=0, Device::default())
+        .unwrap();
+    let mut empty_builder = MemoryMapBuilder::<Device>::new();
+    assert!(matches!(
+        empty_builder.io_alias(0..=0, foreign_dev, 0),
+        Err(BusError::InvalidDeviceId(id)) if id == foreign_dev
+    ));
+    assert!(matches!(
+        builder.io_alias(0xB000..=0xB001, dev, u16::MAX),
+        Err(BusError::InvalidDeviceOffset {
+            base_offset: u16::MAX,
+            window_size: 2,
+        })
+    ));
+
+    let mut map = builder.build();
+
+    // Primary and mirrored windows hit the same register offset 2.
+    map.write(0x3FBE, 0x77);
+    assert_eq!(map.device(dev).last_write, Some((2, 0x77)));
+    assert_eq!(map.read(0x3FC2), 0x77);
+    assert_eq!(map.device(dev).reads, 1);
+
+    // Cross-page alias with base_offset > start.
+    map.write(0x0100, 0x33);
+    assert_eq!(map.device(dev).last_write, Some((0x1002, 0x33)));
+    assert_eq!(map.peek(0x0100), 0x33);
+
+    // Full-page alias.
+    map.write(0x907F, 0x44);
+    assert_eq!(map.device(dev).last_write, Some((0x207F, 0x44)));
+
+    // Max u16 offset.
+    map.write(0xA000, 0x55);
+    assert_eq!(map.device(dev).last_write, Some((u16::MAX, 0x55)));
+    assert_eq!(map.peek(0xA000), 0x55);
+
+    // Tick and reset still run once for the shared device.
+    assert_eq!(map.tick(7), BusSignals::IRQ);
+    assert_eq!(map.device(dev).samples, 1);
+    assert_eq!(map.device(dev).cycles, 7);
+    map.reset();
+    assert_eq!(map.device(dev).resets, 1);
+}
+
+#[test]
+fn shared_rom_supports_fixed_and_banked_views_without_copying() {
+    let mut bytes = Vec::with_capacity(4 * 512);
+    for bank in 0u8..4 {
+        let mut page = vec![bank * 0x10; 512];
+        page[0] = bank;
+        page[511] = 0xF0 | bank;
+        bytes.extend_from_slice(&page);
+    }
+
+    let mut builder = MemoryMapBuilder::<()>::new();
+    let rom = builder.rom(RomImage::from_bytes(bytes.clone()));
+    // Fixed tail view (last 2 banks = 1024 bytes) + banked view over the same ROM.
+    builder.fixed_rom_view(0x8000..=0x83FF, rom, 1024).unwrap();
+    let bank = builder
+        .banked_rom_view_with_initial(0x4000..=0x41FF, rom, 512, 3)
+        .unwrap();
+    builder
+        .bank_switch_at(0x3FFC, bank, BankSwitchConfig::read_write(0x03))
+        .unwrap();
+
+    // Validation on ROM views leaves the builder usable.
+    assert!(matches!(
+        builder.fixed_rom_view(0x9000..=0x9001, rom, bytes.len() - 1),
+        Err(BusError::InvalidRomView {
+            rom_size: 2048,
+            offset: 2047,
+            window_size: 2,
+        })
+    ));
+    assert!(matches!(
+        builder.fixed_rom_view(0x9000..=0x9000, rom, usize::MAX),
+        Err(BusError::InvalidRomView {
+            rom_size: 2048,
+            offset: usize::MAX,
+            window_size: 1,
+        })
+    ));
+    let mut other = MemoryMapBuilder::<()>::new();
+    assert!(matches!(
+        other.fixed_rom_view(0..=0, rom, 0),
+        Err(BusError::InvalidRomId(id)) if id == rom
+    ));
+    assert!(matches!(
+        other.banked_rom_view(0..=0, rom, 1),
+        Err(BusError::InvalidRomId(id)) if id == rom
+    ));
+
+    let mut map = builder.build();
+    assert_eq!(map.rom(rom), bytes.as_slice());
+    assert!(format!("{map:?}").contains("rom_images: 1"));
+
+    // Bank 3 in banked window matches second half of fixed tail view.
+    assert_eq!(map.peek(0x4000), 3);
+    assert_eq!(map.peek(0x41FF), 0xF3);
+    assert_eq!(map.peek(0x8200), 3);
+    assert_eq!(map.peek(0x83FF), 0xF3);
+
+    // Switch to bank 0 and verify fixed tail view is unchanged.
+    map.write(0x3FFC, 0);
+    assert_eq!(map.peek(0x4000), 0);
+    assert_eq!(map.peek(0x41FF), 0xF0);
+    assert_eq!(map.peek(0x8000), 2);
+    assert_eq!(map.peek(0x83FF), 0xF3);
+}
+
+#[test]
+fn try_access_methods_distinguish_mapped_from_unmapped() {
+    let mut builder = MemoryMapBuilder::new();
+    builder.open_bus(0xFF);
+    builder.ram(0x0000..=0x0003).unwrap();
+    builder
+        .fixed_rom(0x8000..=0x8001, RomImage::from_bytes([0xFF, 0x42]))
+        .unwrap();
+    let bank = builder
+        .banked_rom(0x4000..=0x4000, RomImage::from_bytes([0x11, 0x22]), 1)
+        .unwrap();
+    builder
+        .bank_switch_at(0x3FFC, bank, BankSwitchConfig::write_only(0x01))
+        .unwrap();
+    let dev = builder.io(0x2000..=0x2000, Device::default()).unwrap();
+
+    let mut map = builder.build();
+
+    // Unmapped address.
+    assert_eq!(map.try_peek(0x5000), None);
+    assert_eq!(map.try_read(0x5000), None);
+    assert!(!map.try_write(0x5000, 0x12));
+    assert_eq!(map.peek(0x5000), 0xFF);
+
+    // Mapped RAM holding the open-bus byte 0xFF is still Some(0xFF).
+    assert!(map.try_write(0x0000, 0xFF));
+    assert_eq!(map.try_peek(0x0000), Some(0xFF));
+    assert_eq!(map.try_read(0x0000), Some(0xFF));
+
+    // Mapped ROM writes succeed as mapped no-ops.
+    assert_eq!(map.try_peek(0x8000), Some(0xFF));
+    assert!(map.try_write(0x8000, 0x00));
+    assert_eq!(map.try_read(0x8000), Some(0xFF));
+    assert!(map.try_write(0x4000, 0x99));
+    assert_eq!(map.try_read(0x4000), Some(0x11));
+
+    // Write-only bank switch register is mapped, so reads return Some(open_bus).
+    assert_eq!(map.try_peek(0x3FFC), Some(0xFF));
+    assert_eq!(map.try_read(0x3FFC), Some(0xFF));
+    assert!(map.try_write(0x3FFC, 1));
+    assert_eq!(map.try_peek(0x4000), Some(0x22));
+
+    // Mapped IoDevice: try_peek is side-effect-free, try_read applies side effects.
+    assert!(map.try_write(0x2000, 0xAB));
+    assert_eq!(map.try_peek(0x2000), Some(0xAB));
+    assert_eq!(map.device(dev).reads, 0);
+    assert_eq!(map.try_read(0x2000), Some(0xAB));
+    assert_eq!(map.device(dev).reads, 1);
+}
+
+#[test]
+#[should_panic(expected = "RomId is out of bounds for this MemoryMap")]
+fn rom_panics_on_out_of_bounds_handle() {
+    MemoryMapBuilder::<()>::new().build().rom(foreign_rom_id());
 }
 
 fn foreign_bank_id() -> BankId {

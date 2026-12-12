@@ -27,4 +27,4 @@ pub use builder::MemoryMapBuilder;
 pub use device::{DeviceId, IoDevice};
 pub use error::BusError;
 pub use map::{MemoryMap, RamId};
-pub use rom::{BankId, BankSwitchConfig, RomImage};
+pub use rom::{BankId, BankSwitchConfig, RomId, RomImage};

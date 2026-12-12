@@ -1,15 +1,21 @@
 use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
 
 use crate::{
-    BankId, BankSwitchConfig, BusError, DeviceId, IoDevice, MemoryMap, RamId, RomImage,
+    BankId, BankSwitchConfig, BusError, DeviceId, IoDevice, MemoryMap, RamId, RomId, RomImage,
     map::RegionKind,
-    rom::{BankSwitchState, BankedRom},
+    rom::{BankSwitchState, BankedRom, FixedRomView},
 };
+
+struct PendingRegion {
+    end: u16,
+    effective_start: u16,
+    kind: RegionKind,
+}
 
 /// Registers address ranges and validates their configuration before building a map.
 pub struct MemoryMapBuilder<D: IoDevice = Box<dyn IoDevice>> {
     map: MemoryMap<D>,
-    regions: BTreeMap<u16, (u16, RegionKind)>,
+    regions: BTreeMap<u16, PendingRegion>,
 }
 
 impl<D: IoDevice> fmt::Debug for MemoryMapBuilder<D> {
@@ -56,6 +62,13 @@ impl<D: IoDevice> MemoryMapBuilder<D> {
         Ok(id)
     }
 
+    /// Register a ROM image once so it can be shared by fixed and banked views.
+    pub fn rom(&mut self, rom: RomImage) -> RomId {
+        let id = RomId(self.map.roms.len());
+        self.map.roms.push(rom);
+        id
+    }
+
     pub fn fixed_rom(
         &mut self,
         range: RangeInclusive<u16>,
@@ -68,8 +81,42 @@ impl<D: IoDevice> MemoryMapBuilder<D> {
                 actual: rom.len(),
             });
         }
+        let rom_id = self.rom(rom);
         let index = self.map.fixed_roms.len() as u16;
-        self.map.fixed_roms.push(rom);
+        self.map.fixed_roms.push(FixedRomView {
+            rom: rom_id,
+            base_offset: 0,
+        });
+        self.register(range, RegionKind::FixedRom(index));
+        Ok(self)
+    }
+
+    /// Map a fixed window starting at byte `offset` inside a registered ROM image.
+    pub fn fixed_rom_view(
+        &mut self,
+        range: RangeInclusive<u16>,
+        rom: RomId,
+        offset: usize,
+    ) -> Result<&mut Self, BusError> {
+        let window_size = self.validate_range(&range)?;
+        let Some(image) = self.map.roms.get(rom.0) else {
+            return Err(BusError::InvalidRomId(rom));
+        };
+        if offset
+            .checked_add(window_size)
+            .is_none_or(|end| end > image.len())
+        {
+            return Err(BusError::InvalidRomView {
+                rom_size: image.len(),
+                offset,
+                window_size,
+            });
+        }
+        let index = self.map.fixed_roms.len() as u16;
+        self.map.fixed_roms.push(FixedRomView {
+            rom,
+            base_offset: offset,
+        });
         self.register(range, RegionKind::FixedRom(index));
         Ok(self)
     }
@@ -93,25 +140,48 @@ impl<D: IoDevice> MemoryMapBuilder<D> {
         initial_bank: usize,
     ) -> Result<BankId, BusError> {
         let window_size = self.validate_range(&range)?;
-        let rom_size = rom.len();
-        if rom.is_empty() || window_size > bank_size || !rom_size.is_multiple_of(bank_size) {
-            return Err(BusError::InvalidBankSize {
-                rom_size,
-                bank_size,
-                window_size,
-            });
-        }
-        let bank_count = rom_size / bank_size;
-        if initial_bank >= bank_count {
-            return Err(BusError::InvalidInitialBank {
-                initial_bank,
-                bank_count,
-            });
-        }
+        let bank_count = validate_bank_params(rom.len(), bank_size, window_size, initial_bank)?;
+        let rom_id = self.rom(rom);
         let id = BankId(self.map.banked_roms.len() as u16);
         self.map.banked_roms.push(BankedRom {
-            image: rom,
+            rom: rom_id,
             bank_size,
+            bank_count,
+            initial_bank,
+            active_bank: initial_bank,
+        });
+        self.register(range, RegionKind::BankedRom(id));
+        Ok(id)
+    }
+
+    /// Map a banked window over a registered ROM image with bank zero selected.
+    pub fn banked_rom_view(
+        &mut self,
+        range: RangeInclusive<u16>,
+        rom: RomId,
+        bank_size: usize,
+    ) -> Result<BankId, BusError> {
+        self.banked_rom_view_with_initial(range, rom, bank_size, 0)
+    }
+
+    /// Map a banked window over a registered ROM image and select `initial_bank`.
+    pub fn banked_rom_view_with_initial(
+        &mut self,
+        range: RangeInclusive<u16>,
+        rom: RomId,
+        bank_size: usize,
+        initial_bank: usize,
+    ) -> Result<BankId, BusError> {
+        let window_size = self.validate_range(&range)?;
+        let Some(image) = self.map.roms.get(rom.0) else {
+            return Err(BusError::InvalidRomId(rom));
+        };
+        let bank_count = validate_bank_params(image.len(), bank_size, window_size, initial_bank)?;
+        let id = BankId(self.map.banked_roms.len() as u16);
+        self.map.banked_roms.push(BankedRom {
+            rom,
+            bank_size,
+            bank_count,
             initial_bank,
             active_bank: initial_bank,
         });
@@ -164,10 +234,37 @@ impl<D: IoDevice> MemoryMapBuilder<D> {
         Ok(id)
     }
 
+    /// Map an additional address range to an existing device starting at `base_offset`.
+    ///
+    /// Regardless of how many ranges reference the device, `reset()` runs once
+    /// per device, and `tick()` runs once per call for devices that opt in via
+    /// [`IoDevice::participates_in_tick`].
+    pub fn io_alias(
+        &mut self,
+        range: RangeInclusive<u16>,
+        device: DeviceId,
+        base_offset: u16,
+    ) -> Result<&mut Self, BusError> {
+        let window_size = self.validate_range(&range)?;
+        if usize::from(device.0) >= self.map.devices.len() {
+            return Err(BusError::InvalidDeviceId(device));
+        }
+        if usize::from(base_offset) + window_size > usize::from(u16::MAX) + 1 {
+            return Err(BusError::InvalidDeviceOffset {
+                base_offset,
+                window_size,
+            });
+        }
+        let effective_start = (*range.start()).wrapping_sub(base_offset);
+        self.register_with_effective_start(range, effective_start, RegionKind::Io(device));
+        Ok(self)
+    }
+
     /// Finalize the page table and sample device tick participation.
     pub fn build(mut self) -> MemoryMap<D> {
-        for (start, (end, kind)) in self.regions {
-            self.map.install_region(start, end, kind);
+        for (start, region) in self.regions {
+            self.map
+                .install_region(start, region.end, region.effective_start, region.kind);
         }
         self.map.cache_active_devices();
         self.map
@@ -184,22 +281,66 @@ impl<D: IoDevice> MemoryMapBuilder<D> {
         let (start, end) = (*range.start(), *range.end());
         // Existing regions are sorted and disjoint, so the last region that
         // starts at or before `end` also has the latest end among candidates.
-        if let Some((&existing_start, &(existing_end, _))) = self.regions.range(..=end).next_back()
-            && existing_end >= start
+        if let Some((&existing_start, existing)) = self.regions.range(..=end).next_back()
+            && existing.end >= start
         {
             return Err(BusError::Overlap {
                 new_range: range.clone(),
-                existing_range: existing_start..=existing_end,
+                existing_range: existing_start..=existing.end,
             });
         }
         Ok(usize::from(end) - usize::from(start) + 1)
     }
 
     fn register(&mut self, range: RangeInclusive<u16>, kind: RegionKind) {
+        let start = *range.start();
+        self.register_with_effective_start(range, start, kind);
+    }
+
+    fn register_with_effective_start(
+        &mut self,
+        range: RangeInclusive<u16>,
+        effective_start: u16,
+        kind: RegionKind,
+    ) {
         // Each validated region reserves at least one of the 65536 addresses.
         // Before registering it, its storage index therefore fits in a u16.
-        self.regions.insert(*range.start(), (*range.end(), kind));
+        self.regions.insert(
+            *range.start(),
+            PendingRegion {
+                end: *range.end(),
+                effective_start,
+                kind,
+            },
+        );
     }
+}
+
+fn validate_bank_params(
+    rom_size: usize,
+    bank_size: usize,
+    window_size: usize,
+    initial_bank: usize,
+) -> Result<usize, BusError> {
+    if rom_size == 0
+        || bank_size == 0
+        || window_size > bank_size
+        || !rom_size.is_multiple_of(bank_size)
+    {
+        return Err(BusError::InvalidBankSize {
+            rom_size,
+            bank_size,
+            window_size,
+        });
+    }
+    let bank_count = rom_size / bank_size;
+    if initial_bank >= bank_count {
+        return Err(BusError::InvalidInitialBank {
+            initial_bank,
+            bank_count,
+        });
+    }
+    Ok(bank_count)
 }
 
 impl MemoryMapBuilder<Box<dyn IoDevice>> {

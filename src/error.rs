@@ -1,6 +1,6 @@
 use std::{error::Error, fmt, io, ops::RangeInclusive};
 
-use crate::BankId;
+use crate::{BankId, DeviceId, RomId};
 
 /// An error loading a ROM image or registering a memory map region.
 #[derive(Debug)]
@@ -17,6 +17,12 @@ pub enum BusError {
         expected: usize,
         actual: usize,
     },
+    InvalidRomId(RomId),
+    InvalidRomView {
+        rom_size: usize,
+        offset: usize,
+        window_size: usize,
+    },
     InvalidBankSize {
         rom_size: usize,
         bank_size: usize,
@@ -30,6 +36,11 @@ pub enum BusError {
     InvalidBankSwitchConfig {
         mask: u8,
         shift: u8,
+    },
+    InvalidDeviceId(DeviceId),
+    InvalidDeviceOffset {
+        base_offset: u16,
+        window_size: usize,
     },
     Io(io::Error),
 }
@@ -54,6 +65,15 @@ impl fmt::Display for BusError {
             Self::RomSizeMismatch { expected, actual } => {
                 write!(f, "expected {expected} ROM bytes, got {actual}")
             }
+            Self::InvalidRomId(rom) => write!(f, "unknown ROM handle {rom:?}"),
+            Self::InvalidRomView {
+                rom_size,
+                offset,
+                window_size,
+            } => write!(
+                f,
+                "ROM view offset {offset} with {window_size}-byte window exceeds {rom_size}-byte ROM"
+            ),
             Self::InvalidBankSize {
                 rom_size,
                 bank_size,
@@ -73,6 +93,14 @@ impl fmt::Display for BusError {
             Self::InvalidBankSwitchConfig { mask, shift } => {
                 write!(f, "invalid bank-switch mask {mask:#04x} and shift {shift}")
             }
+            Self::InvalidDeviceId(device) => write!(f, "unknown device handle {device:?}"),
+            Self::InvalidDeviceOffset {
+                base_offset,
+                window_size,
+            } => write!(
+                f,
+                "device offset {base_offset:#06x} with {window_size}-byte window overflows u16"
+            ),
             Self::Io(error) => write!(f, "could not load ROM image: {error}"),
         }
     }

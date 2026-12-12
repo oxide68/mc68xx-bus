@@ -3,8 +3,8 @@ use std::fmt;
 use mc6809_core::{BusSignals, Clocked, Memory};
 
 use crate::{
-    BankId, DeviceId, IoDevice, RomImage,
-    rom::{BankSwitchState, BankedRom},
+    BankId, DeviceId, IoDevice, RomId, RomImage,
+    rom::{BankSwitchState, BankedRom, FixedRomView},
 };
 
 #[derive(Clone, Copy)]
@@ -23,8 +23,9 @@ struct SubRegion {
 
 #[derive(Clone, Copy)]
 struct Mapping {
-    // Keep the original region start in every page it spans so all accesses
-    // use the same region-relative offset, including on unaligned boundaries.
+    // Store `start.wrapping_sub(base_offset)` in every page a region spans so
+    // `addr.wrapping_sub(start)` produces the region- or device-relative offset
+    // across unaligned boundaries and aliased device windows.
     start: u16,
     kind: RegionKind,
 }
@@ -51,7 +52,8 @@ pub struct MemoryMap<D: IoDevice = Box<dyn IoDevice>> {
     pages: [Page; 256],
     sub_pages: Vec<Vec<SubRegion>>,
     pub(crate) rams: Vec<Vec<u8>>,
-    pub(crate) fixed_roms: Vec<RomImage>,
+    pub(crate) roms: Vec<RomImage>,
+    pub(crate) fixed_roms: Vec<FixedRomView>,
     pub(crate) banked_roms: Vec<BankedRom>,
     pub(crate) bank_switches: Vec<BankSwitchState>,
     pub(crate) devices: Vec<D>,
@@ -63,6 +65,7 @@ impl<D: IoDevice> fmt::Debug for MemoryMap<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryMap")
             .field("ram_regions", &self.rams.len())
+            .field("rom_images", &self.roms.len())
             .field("fixed_rom_regions", &self.fixed_roms.len())
             .field("banked_rom_regions", &self.banked_roms.len())
             .field("bank_switch_registers", &self.bank_switches.len())
@@ -79,6 +82,7 @@ impl<D: IoDevice> MemoryMap<D> {
             pages: [Page::Unmapped; 256],
             sub_pages: Vec::new(),
             rams: Vec::new(),
+            roms: Vec::new(),
             fixed_roms: Vec::new(),
             banked_roms: Vec::new(),
             bank_switches: Vec::new(),
@@ -88,8 +92,17 @@ impl<D: IoDevice> MemoryMap<D> {
         }
     }
 
-    pub(crate) fn install_region(&mut self, start: u16, end: u16, kind: RegionKind) {
-        let mapping = Mapping { start, kind };
+    pub(crate) fn install_region(
+        &mut self,
+        start: u16,
+        end: u16,
+        effective_start: u16,
+        kind: RegionKind,
+    ) {
+        let mapping = Mapping {
+            start: effective_start,
+            kind,
+        };
         for page in (start >> 8)..=(end >> 8) {
             let page_start = page << 8;
             let lo = start.max(page_start) as u8;
@@ -151,6 +164,20 @@ impl<D: IoDevice> MemoryMap<D> {
             .expect("RamId is out of bounds for this MemoryMap")
     }
 
+    /// Borrow a registered ROM image's full byte slice directly.
+    ///
+    /// Useful for tools that inspect physical ROM offsets (such as checksums or
+    /// disassemblers). For CPU-mapped addresses that may cross regions, use
+    /// [`Memory::peek`].
+    ///
+    /// Panics if the handle index is out of bounds.
+    pub fn rom(&self, id: RomId) -> &[u8] {
+        self.roms
+            .get(id.0)
+            .expect("RomId is out of bounds for this MemoryMap")
+            .as_slice()
+    }
+
     /// Return the currently selected bank.
     ///
     /// Panics if the handle index is out of bounds.
@@ -178,7 +205,7 @@ impl<D: IoDevice> MemoryMap<D> {
         self.banked_roms
             .get(usize::from(id.0))
             .expect("BankId is out of bounds for this MemoryMap")
-            .bank_count()
+            .bank_count
     }
 
     /// Access a mapped device.
@@ -221,6 +248,58 @@ impl<D: IoDevice> MemoryMap<D> {
         }
     }
 
+    /// Read a byte from `addr`, returning `None` if `addr` is unmapped.
+    ///
+    /// Mapped reads apply device side effects. Reading a write-only bank-switch
+    /// register returns `Some(open_bus)` because the address is mapped.
+    #[inline]
+    pub fn try_read(&mut self, addr: u16) -> Option<u8> {
+        let mapping = self.mapping(addr)?;
+        let offset = addr.wrapping_sub(mapping.start);
+        Some(match mapping.kind {
+            RegionKind::Io(id) => self.devices[usize::from(id.0)].read(offset),
+            kind => self.peek_mapped(kind, offset),
+        })
+    }
+
+    /// Inspect a byte at `addr` without side effects, returning `None` if `addr` is unmapped.
+    ///
+    /// Peeking a write-only bank-switch register returns `Some(open_bus)`
+    /// because the address is mapped.
+    #[inline]
+    pub fn try_peek(&self, addr: u16) -> Option<u8> {
+        let mapping = self.mapping(addr)?;
+        Some(self.peek_mapped(mapping.kind, addr.wrapping_sub(mapping.start)))
+    }
+
+    /// Write `value` to `addr`, returning `true` if `addr` is mapped or `false` if unmapped.
+    ///
+    /// Writes to mapped read-only ROM regions return `true` even though they
+    /// have no effect.
+    #[inline]
+    pub fn try_write(&mut self, addr: u16, value: u8) -> bool {
+        let Some(mapping) = self.mapping(addr) else {
+            return false;
+        };
+        let offset = addr.wrapping_sub(mapping.start);
+        match mapping.kind {
+            RegionKind::Ram(id) => {
+                self.rams[usize::from(id.0)][usize::from(offset)] = value;
+            }
+            RegionKind::BankSwitch(index) => {
+                let switch = &mut self.bank_switches[usize::from(index)];
+                switch.latch = value & switch.config.mask;
+                let bank = usize::from(switch.latch >> switch.config.shift);
+                self.banked_roms[usize::from(switch.bank.0)].set_bank(bank);
+            }
+            RegionKind::Io(id) => {
+                self.devices[usize::from(id.0)].write(offset, value);
+            }
+            RegionKind::FixedRom(_) | RegionKind::BankedRom(_) => {}
+        }
+        true
+    }
+
     #[inline]
     fn mapping(&self, addr: u16) -> Option<Mapping> {
         match self.pages[usize::from(addr >> 8)] {
@@ -241,9 +320,13 @@ impl<D: IoDevice> MemoryMap<D> {
         match kind {
             RegionKind::Ram(id) => self.rams[usize::from(id.0)][usize::from(offset)],
             RegionKind::FixedRom(index) => {
-                self.fixed_roms[usize::from(index)].as_slice()[usize::from(offset)]
+                let view = self.fixed_roms[usize::from(index)];
+                self.roms[view.rom.0].as_slice()[view.base_offset + usize::from(offset)]
             }
-            RegionKind::BankedRom(id) => self.banked_roms[usize::from(id.0)].read(offset),
+            RegionKind::BankedRom(id) => {
+                let banked = self.banked_roms[usize::from(id.0)];
+                self.roms[banked.rom.0].as_slice()[banked.byte_offset(offset)]
+            }
             RegionKind::BankSwitch(index) => {
                 let switch = self.bank_switches[usize::from(index)];
                 if switch.config.readable {
@@ -260,44 +343,17 @@ impl<D: IoDevice> MemoryMap<D> {
 impl<D: IoDevice> Memory for MemoryMap<D> {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
-        let Some(mapping) = self.mapping(addr) else {
-            return self.open_bus;
-        };
-        let offset = addr - mapping.start;
-        match mapping.kind {
-            RegionKind::Io(id) => self.devices[usize::from(id.0)].read(offset),
-            kind => self.peek_mapped(kind, offset),
-        }
+        self.try_read(addr).unwrap_or(self.open_bus)
     }
 
     #[inline]
     fn peek(&self, addr: u16) -> u8 {
-        let Some(mapping) = self.mapping(addr) else {
-            return self.open_bus;
-        };
-        self.peek_mapped(mapping.kind, addr - mapping.start)
+        self.try_peek(addr).unwrap_or(self.open_bus)
     }
 
     #[inline]
     fn write(&mut self, addr: u16, value: u8) {
-        let Some(mapping) = self.mapping(addr) else {
-            return;
-        };
-        match mapping.kind {
-            RegionKind::Ram(id) => {
-                self.rams[usize::from(id.0)][usize::from(addr - mapping.start)] = value;
-            }
-            RegionKind::BankSwitch(index) => {
-                let switch = &mut self.bank_switches[usize::from(index)];
-                switch.latch = value & switch.config.mask;
-                let bank = usize::from(switch.latch >> switch.config.shift);
-                self.banked_roms[usize::from(switch.bank.0)].set_bank(bank);
-            }
-            RegionKind::Io(id) => {
-                self.devices[usize::from(id.0)].write(addr - mapping.start, value);
-            }
-            RegionKind::FixedRom(_) | RegionKind::BankedRom(_) => {}
-        }
+        let _ = self.try_write(addr, value);
     }
 }
 
