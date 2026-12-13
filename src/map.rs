@@ -1,16 +1,22 @@
-use std::fmt;
-
-use mc6809_core::{BusSignals, Clocked, Memory};
+use std::{fmt, ops::Range};
 
 use crate::{
-    BankId, BusDevice, DeviceFault, DeviceId, RomId, RomImage,
+    BankId, BusDevice, BusSignals, DeviceFault, DeviceId, RomId,
     rom::{BankSwitchState, BankedRom, FixedRomView},
 };
 
 #[derive(Clone, Copy)]
 enum Page {
     Unmapped,
-    Full(Mapping),
+    // Wrapping bias translates a CPU address into the packed RAM buffer.
+    Ram(u16),
+    // Byte index at the beginning of a complete ROM page.
+    FixedRom(u32),
+    // Partial pages and views beyond 4 GiB retain a full-width base.
+    RomView { index: u16, start: u16 },
+    BankedRom { id: BankId, start: u16 },
+    BankSwitch(u16),
+    Device { id: DeviceId, start: u16 },
     Mixed(u16),
 }
 
@@ -18,16 +24,7 @@ enum Page {
 struct SubRegion {
     start: u8,
     end: u8,
-    mapping: Mapping,
-}
-
-#[derive(Clone, Copy)]
-struct Mapping {
-    // Store `start.wrapping_sub(base_offset)` in every page a region spans so
-    // `addr.wrapping_sub(start)` produces the region- or device-relative offset
-    // across unaligned boundaries and aliased device windows.
-    start: u16,
-    kind: RegionKind,
+    mapping: Page,
 }
 
 /// Index of a RAM region in the map built by the originating builder.
@@ -46,13 +43,29 @@ pub(crate) enum RegionKind {
     Device(DeviceId),
 }
 
-/// A page-dispatched 6809 address space with optional memory-mapped peripherals.
+/// A page-dispatched 16-bit address space with optional memory-mapped devices.
+///
+/// The builder classifies each 256-byte page according to the ranges it covers.
+/// Reads, peeks and writes use the high address byte to select a page.
+///
+/// | Page | Coverage | Lookup |
+/// | --- | --- | --- |
+/// | Unmapped | No ranges | Immediately reports an unmapped address |
+/// | Full | One range covers the entire page | Uses the stored mapping directly |
+/// | Mixed | A partial range or several ranges | Linearly scans that page's ranges using the low address byte |
+///
+/// For example, two adjacent windows at `0x3f00..=0x3f7f` and `0x3f80..=0x3fff`
+/// make page `0x3f` mixed even though every byte is mapped. Only accesses to
+/// that page search those windows. Gaps in a mixed page behave like unmapped
+/// addresses.
 #[derive(Clone)]
 pub struct MemoryMap<D: BusDevice = Box<dyn BusDevice>> {
     pages: [Page; 256],
     sub_pages: Vec<Vec<SubRegion>>,
-    pub(crate) rams: Vec<Vec<u8>>,
-    pub(crate) roms: Vec<RomImage>,
+    pub(crate) ram_data: Box<[u8]>,
+    pub(crate) ram_ranges: Vec<Range<usize>>,
+    pub(crate) rom_data: Box<[u8]>,
+    pub(crate) rom_ranges: Vec<Range<usize>>,
     pub(crate) fixed_roms: Vec<FixedRomView>,
     pub(crate) banked_roms: Vec<BankedRom>,
     pub(crate) bank_switches: Vec<BankSwitchState>,
@@ -64,8 +77,8 @@ pub struct MemoryMap<D: BusDevice = Box<dyn BusDevice>> {
 impl<D: BusDevice> fmt::Debug for MemoryMap<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryMap")
-            .field("ram_regions", &self.rams.len())
-            .field("rom_images", &self.roms.len())
+            .field("ram_regions", &self.ram_ranges.len())
+            .field("rom_images", &self.rom_ranges.len())
             .field("fixed_rom_regions", &self.fixed_roms.len())
             .field("banked_rom_regions", &self.banked_roms.len())
             .field("bank_switch_registers", &self.bank_switches.len())
@@ -81,8 +94,10 @@ impl<D: BusDevice> MemoryMap<D> {
         Self {
             pages: [Page::Unmapped; 256],
             sub_pages: Vec::new(),
-            rams: Vec::new(),
-            roms: Vec::new(),
+            ram_data: Box::new([]),
+            ram_ranges: Vec::new(),
+            rom_data: Box::new([]),
+            rom_ranges: Vec::new(),
             fixed_roms: Vec::new(),
             banked_roms: Vec::new(),
             bank_switches: Vec::new(),
@@ -94,22 +109,35 @@ impl<D: BusDevice> MemoryMap<D> {
 
     pub(crate) fn install_region(
         &mut self,
-        start: u16,
+        range_start: u16,
         end: u16,
-        effective_start: u16,
+        start: u16,
         kind: RegionKind,
     ) {
-        let mapping = Mapping {
-            start: effective_start,
-            kind,
-        };
-        for page in (start >> 8)..=(end >> 8) {
+        for page in (range_start >> 8)..=(end >> 8) {
             let page_start = page << 8;
-            let lo = start.max(page_start) as u8;
+            let lo = range_start.max(page_start) as u8;
             let hi = end.min(page_start | 0xFF) as u8;
+            let full = lo == 0 && hi == u8::MAX;
+            let mapping = match kind {
+                RegionKind::Ram(id) => {
+                    // Non-overlapping RAM ranges occupy at most 64 KiB in total.
+                    let base = self.ram_ranges[usize::from(id.0)].start as u16;
+                    Page::Ram(base.wrapping_sub(start))
+                }
+                RegionKind::FixedRom(index) if full => {
+                    let base = self.fixed_roms[usize::from(index)].base_offset
+                        + usize::from(page_start - start);
+                    u32::try_from(base).map_or(Page::RomView { index, start }, Page::FixedRom)
+                }
+                RegionKind::FixedRom(index) => Page::RomView { index, start },
+                RegionKind::BankedRom(id) => Page::BankedRom { id, start },
+                RegionKind::BankSwitch(index) => Page::BankSwitch(index),
+                RegionKind::Device(id) => Page::Device { id, start },
+            };
             let entry = &mut self.pages[usize::from(page)];
-            if lo == 0 && hi == 0xFF {
-                *entry = Page::Full(mapping);
+            if full {
+                *entry = mapping;
                 continue;
             }
             let index = match *entry {
@@ -120,7 +148,7 @@ impl<D: BusDevice> MemoryMap<D> {
                     self.sub_pages.push(Vec::new());
                     index
                 }
-                Page::Full(_) => unreachable!("builder validated that regions do not overlap"),
+                _ => unreachable!("builder validated that regions do not overlap"),
             };
             self.sub_pages[index].push(SubRegion {
                 start: lo,
@@ -142,13 +170,16 @@ impl<D: BusDevice> MemoryMap<D> {
     /// Borrow a mapped RAM region's backing slice directly.
     ///
     /// Useful for saving NVRAM or dumping a known RAM region. For ranges that
-    /// may cross into ROM, MMIO, or unmapped space, use [`Memory::peek`].
+    /// may cross into ROM, MMIO, or unmapped space, use [`MemoryMap::peek`].
     ///
     /// Panics if the handle index is out of bounds.
     pub fn ram(&self, id: RamId) -> &[u8] {
-        self.rams
+        let range = self
+            .ram_ranges
             .get(usize::from(id.0))
             .expect("RamId is out of bounds for this MemoryMap")
+            .clone();
+        &self.ram_data[range]
     }
 
     /// Mutably borrow a mapped RAM region's backing slice directly.
@@ -159,23 +190,28 @@ impl<D: BusDevice> MemoryMap<D> {
     ///
     /// Panics if the handle index is out of bounds.
     pub fn ram_mut(&mut self, id: RamId) -> &mut [u8] {
-        self.rams
-            .get_mut(usize::from(id.0))
+        let range = self
+            .ram_ranges
+            .get(usize::from(id.0))
             .expect("RamId is out of bounds for this MemoryMap")
+            .clone();
+        &mut self.ram_data[range]
     }
 
     /// Borrow a registered ROM image's full byte slice directly.
     ///
     /// Useful for tools that inspect physical ROM offsets (such as checksums or
     /// disassemblers). For CPU-mapped addresses that may cross regions, use
-    /// [`Memory::peek`].
+    /// [`MemoryMap::peek`].
     ///
     /// Panics if the handle index is out of bounds.
     pub fn rom(&self, id: RomId) -> &[u8] {
-        self.roms
+        let range = self
+            .rom_ranges
             .get(id.0)
             .expect("RomId is out of bounds for this MemoryMap")
-            .as_slice()
+            .clone();
+        &self.rom_data[range]
     }
 
     /// Return the currently selected bank.
@@ -211,6 +247,7 @@ impl<D: BusDevice> MemoryMap<D> {
     /// Access a mapped device.
     ///
     /// Panics if the handle index is out of bounds.
+    #[inline]
     pub fn device(&self, id: DeviceId) -> &D {
         self.devices
             .get(usize::from(id.0))
@@ -220,6 +257,7 @@ impl<D: BusDevice> MemoryMap<D> {
     /// Mutate a mapped device while preserving its build-time tick participation.
     ///
     /// Panics if the handle index is out of bounds.
+    #[inline]
     pub fn device_mut(&mut self, id: DeviceId) -> &mut D {
         self.devices
             .get_mut(usize::from(id.0))
@@ -230,6 +268,7 @@ impl<D: BusDevice> MemoryMap<D> {
     /// while preserving each device's build-time tick participation.
     ///
     /// Panics if any handle index is out of bounds or appears more than once.
+    #[inline]
     pub fn devices_disjoint_mut<const N: usize>(&mut self, ids: [DeviceId; N]) -> [&mut D; N] {
         let indices = ids.map(|id| usize::from(id.0));
         match self.devices.get_disjoint_mut(indices) {
@@ -248,7 +287,7 @@ impl<D: BusDevice> MemoryMap<D> {
     /// RAM contents are preserved.
     pub fn reset(&mut self) {
         for rom in &mut self.banked_roms {
-            rom.active_bank = rom.initial_bank;
+            rom.reset();
         }
         for switch in &mut self.bank_switches {
             switch.latch = 0;
@@ -260,9 +299,7 @@ impl<D: BusDevice> MemoryMap<D> {
 
     /// Zero-fill all mapped RAM for a cold boot.
     pub fn clear_ram(&mut self) {
-        for ram in &mut self.rams {
-            ram.fill(0);
-        }
+        self.ram_data.fill(0);
     }
 
     /// Wrap this map in a step-scoped [`FaultGuard`] that latches the first bus
@@ -273,6 +310,7 @@ impl<D: BusDevice> MemoryMap<D> {
     /// reads from write-only bank-switch latches. Writes to built-in ROM regions
     /// remain ignored no-ops unless [`FaultGuard::fault_on_rom_writes`] is
     /// enabled.
+    #[inline]
     pub fn fault_guard(&mut self) -> FaultGuard<'_, D> {
         FaultGuard {
             map: self,
@@ -287,12 +325,12 @@ impl<D: BusDevice> MemoryMap<D> {
     /// register returns `Some(open_bus)` because the address is mapped.
     #[inline]
     pub fn try_read(&mut self, addr: u16) -> Option<u8> {
-        let mapping = self.mapping(addr)?;
-        let offset = addr.wrapping_sub(mapping.start);
-        Some(match mapping.kind {
-            RegionKind::Device(id) => self.devices[usize::from(id.0)].read(offset),
-            kind => self.peek_mapped(kind, offset),
-        })
+        match self.mapping(addr) {
+            Page::Device { id, start } => {
+                Some(self.devices[usize::from(id.0)].read(addr.wrapping_sub(start)))
+            }
+            page => self.peek_mapped(page, addr),
+        }
     }
 
     /// Inspect a byte at `addr` without side effects, returning `None` if `addr` is unmapped.
@@ -301,8 +339,7 @@ impl<D: BusDevice> MemoryMap<D> {
     /// because the address is mapped.
     #[inline]
     pub fn try_peek(&self, addr: u16) -> Option<u8> {
-        let mapping = self.mapping(addr)?;
-        Some(self.peek_mapped(mapping.kind, addr.wrapping_sub(mapping.start)))
+        self.peek_mapped(self.mapping(addr), addr)
     }
 
     /// Write `value` to `addr`, returning `true` if `addr` is mapped or `false` if unmapped.
@@ -311,56 +348,63 @@ impl<D: BusDevice> MemoryMap<D> {
     /// have no effect.
     #[inline]
     pub fn try_write(&mut self, addr: u16, value: u8) -> bool {
-        let Some(mapping) = self.mapping(addr) else {
-            return false;
-        };
-        let offset = addr.wrapping_sub(mapping.start);
-        match mapping.kind {
-            RegionKind::Ram(id) => {
-                self.rams[usize::from(id.0)][usize::from(offset)] = value;
+        match self.mapping(addr) {
+            Page::Unmapped => return false,
+            Page::Ram(bias) => self.ram_data[usize::from(addr.wrapping_add(bias))] = value,
+            Page::BankSwitch(index) => self.write_bank_switch(index, value),
+            Page::Device { id, start } => {
+                self.devices[usize::from(id.0)].write(addr.wrapping_sub(start), value)
             }
-            RegionKind::BankSwitch(index) => {
-                let switch = &mut self.bank_switches[usize::from(index)];
-                switch.latch = value & switch.config.mask;
-                let bank = usize::from(switch.latch >> switch.config.shift);
-                self.banked_roms[usize::from(switch.bank.0)].set_bank(bank);
-            }
-            RegionKind::Device(id) => {
-                self.devices[usize::from(id.0)].write(offset, value);
-            }
-            RegionKind::FixedRom(_) | RegionKind::BankedRom(_) => {}
+            Page::Mixed(_) => unreachable!(),
+            Page::FixedRom(_) | Page::RomView { .. } | Page::BankedRom { .. } => {}
         }
         true
     }
 
     #[inline]
-    fn mapping(&self, addr: u16) -> Option<Mapping> {
-        match self.pages[usize::from(addr >> 8)] {
-            Page::Unmapped => None,
-            Page::Full(mapping) => Some(mapping),
-            Page::Mixed(index) => {
-                let lo = addr as u8;
-                self.sub_pages[usize::from(index)]
-                    .iter()
-                    .find(|region| region.start <= lo && lo <= region.end)
-                    .map(|region| region.mapping)
-            }
-        }
+    fn write_bank_switch(&mut self, index: u16, value: u8) {
+        let switch = &mut self.bank_switches[usize::from(index)];
+        switch.latch = value & switch.config.mask;
+        let bank = usize::from(switch.latch >> switch.config.shift);
+        self.banked_roms[usize::from(switch.bank.0)].set_bank(bank);
     }
 
     #[inline]
-    fn peek_mapped(&self, kind: RegionKind, offset: u16) -> u8 {
-        match kind {
-            RegionKind::Ram(id) => self.rams[usize::from(id.0)][usize::from(offset)],
-            RegionKind::FixedRom(index) => {
-                let view = self.fixed_roms[usize::from(index)];
-                self.roms[view.rom.0].as_slice()[view.base_offset + usize::from(offset)]
-            }
-            RegionKind::BankedRom(id) => {
-                let banked = self.banked_roms[usize::from(id.0)];
-                self.roms[banked.rom.0].as_slice()[banked.byte_offset(offset)]
-            }
-            RegionKind::BankSwitch(index) => {
+    fn mapping(&self, addr: u16) -> Page {
+        match self.pages[usize::from(addr >> 8)] {
+            Page::Mixed(index) => self.lookup_mixed(addr, index),
+            page => page,
+        }
+    }
+
+    fn lookup_mixed(&self, addr: u16, index: u16) -> Page {
+        let lo = addr as u8;
+        self.sub_pages[usize::from(index)]
+            .iter()
+            .find(|region| region.start <= lo && lo <= region.end)
+            .map_or(Page::Unmapped, |region| region.mapping)
+    }
+
+    #[inline]
+    fn read_rom_view(&self, index: u16, offset: u16) -> u8 {
+        self.rom_data[self.fixed_roms[usize::from(index)].base_offset + usize::from(offset)]
+    }
+
+    #[inline]
+    fn read_banked_rom(&self, id: BankId, offset: u16) -> u8 {
+        self.rom_data[self.banked_roms[usize::from(id.0)].active_base + usize::from(offset)]
+    }
+
+    #[inline]
+    fn peek_mapped(&self, page: Page, addr: u16) -> Option<u8> {
+        Some(match page {
+            Page::Unmapped => return None,
+            Page::Mixed(_) => unreachable!(),
+            Page::Ram(bias) => self.ram_data[usize::from(addr.wrapping_add(bias))],
+            Page::FixedRom(base) => self.rom_data[base as usize + usize::from(addr as u8)],
+            Page::RomView { index, start } => self.read_rom_view(index, addr - start),
+            Page::BankedRom { id, start } => self.read_banked_rom(id, addr - start),
+            Page::BankSwitch(index) => {
                 let switch = self.bank_switches[usize::from(index)];
                 if switch.config.readable {
                     switch.latch
@@ -368,30 +412,41 @@ impl<D: BusDevice> MemoryMap<D> {
                     self.open_bus
                 }
             }
-            RegionKind::Device(id) => self.devices[usize::from(id.0)].peek(offset),
-        }
+            Page::Device { id, start } => {
+                self.devices[usize::from(id.0)].peek(addr.wrapping_sub(start))
+            }
+        })
     }
-}
 
-impl<D: BusDevice> Memory for MemoryMap<D> {
     #[inline]
-    fn read(&mut self, addr: u16) -> u8 {
+    pub fn read(&mut self, addr: u16) -> u8 {
         self.try_read(addr).unwrap_or(self.open_bus)
     }
 
     #[inline]
-    fn peek(&self, addr: u16) -> u8 {
+    pub fn peek(&self, addr: u16) -> u8 {
         self.try_peek(addr).unwrap_or(self.open_bus)
     }
 
     #[inline]
-    fn write(&mut self, addr: u16, value: u8) {
+    pub fn write(&mut self, addr: u16, value: u8) {
         let _ = self.try_write(addr, value);
     }
 }
 
-impl<D: BusDevice> Clocked for MemoryMap<D> {
-    fn tick(&mut self, cycles: u64) -> BusSignals {
+impl<D: BusDevice> MemoryMap<D> {
+    /// Read a big-endian word, wrapping at the end of the address space.
+    pub fn read_word(&mut self, addr: u16) -> u16 {
+        u16::from_be_bytes([self.read(addr), self.read(addr.wrapping_add(1))])
+    }
+    /// Write a big-endian word, wrapping at the end of the address space.
+    pub fn write_word(&mut self, addr: u16, value: u16) {
+        let [hi, lo] = value.to_be_bytes();
+        self.write(addr, hi);
+        self.write(addr.wrapping_add(1), lo);
+    }
+    /// Advance participating devices once and combine their asserted signals.
+    pub fn tick_devices(&mut self, cycles: u64) -> BusSignals {
         let mut signals = BusSignals::EMPTY;
         for &index in &self.active_devices {
             signals |= self.devices[index].tick(cycles);
@@ -428,7 +483,7 @@ pub struct BusFault {
     pub kind: BusFaultKind,
 }
 
-/// Step-scoped [`Memory`] wrapper that latches the first bus fault and suppresses
+/// Step-scoped memory wrapper that latches the first bus fault and suppresses
 /// all subsequent bus effects until consumed via [`FaultGuard::into_fault`].
 pub struct FaultGuard<'a, D: BusDevice = Box<dyn BusDevice>> {
     map: &'a mut MemoryMap<D>,
@@ -465,6 +520,7 @@ impl<D: BusDevice> FaultGuard<'_, D> {
         self.fault
     }
 
+    #[cold]
     fn latch(&mut self, addr: u16, access: BusAccess, kind: BusFaultKind) {
         if self.fault.is_none() {
             self.fault = Some(BusFault { addr, access, kind });
@@ -472,19 +528,26 @@ impl<D: BusDevice> FaultGuard<'_, D> {
     }
 }
 
-impl<D: BusDevice> Memory for FaultGuard<'_, D> {
+impl<D: BusDevice> FaultGuard<'_, D> {
     #[inline]
-    fn read(&mut self, addr: u16) -> u8 {
+    pub fn read(&mut self, addr: u16) -> u8 {
         if self.fault.is_some() {
             return self.map.open_bus;
         }
-        let Some(mapping) = self.map.mapping(addr) else {
-            self.latch(addr, BusAccess::Read, BusFaultKind::Unmapped);
-            return self.map.open_bus;
-        };
-        let offset = addr.wrapping_sub(mapping.start);
-        match mapping.kind {
-            RegionKind::BankSwitch(index) => {
+        self.read_page(self.map.pages[usize::from(addr >> 8)], addr)
+    }
+
+    // Keep the full-page path to one dispatch. A mixed page resolves once
+    // to a leaf entry and then uses the same access and fault rules.
+    #[inline]
+    fn read_page(&mut self, page: Page, addr: u16) -> u8 {
+        match page {
+            Page::Mixed(index) => self.read_mixed(index, addr),
+            Page::Unmapped => {
+                self.latch(addr, BusAccess::Read, BusFaultKind::Unmapped);
+                self.map.open_bus
+            }
+            Page::BankSwitch(index) => {
                 let switch = self.map.bank_switches[usize::from(index)];
                 if switch.config.readable {
                     switch.latch
@@ -493,8 +556,8 @@ impl<D: BusDevice> Memory for FaultGuard<'_, D> {
                     self.map.open_bus
                 }
             }
-            RegionKind::Device(id) => {
-                match self.map.devices[usize::from(id.0)].read_checked(offset) {
+            Page::Device { id, start } => {
+                match self.map.devices[usize::from(id.0)].read_checked(addr.wrapping_sub(start)) {
                     Ok(value) => value,
                     Err(fault) => {
                         self.latch(addr, BusAccess::Read, BusFaultKind::Device { id, fault });
@@ -502,37 +565,36 @@ impl<D: BusDevice> Memory for FaultGuard<'_, D> {
                     }
                 }
             }
-            kind => self.map.peek_mapped(kind, offset),
+            Page::Ram(bias) => self.map.ram_data[usize::from(addr.wrapping_add(bias))],
+            Page::FixedRom(base) => self.map.rom_data[base as usize + usize::from(addr as u8)],
+            Page::RomView { index, start } => self.map.read_rom_view(index, addr - start),
+            Page::BankedRom { id, start } => self.map.read_banked_rom(id, addr - start),
         }
     }
 
+    #[inline(never)]
+    fn read_mixed(&mut self, index: u16, addr: u16) -> u8 {
+        self.read_page(self.map.lookup_mixed(addr, index), addr)
+    }
+
     #[inline]
-    fn peek(&self, addr: u16) -> u8 {
+    pub fn peek(&self, addr: u16) -> u8 {
         self.map.peek(addr)
     }
 
     #[inline]
-    fn write(&mut self, addr: u16, value: u8) {
+    pub fn write(&mut self, addr: u16, value: u8) {
         if self.fault.is_some() {
             return;
         }
-        let Some(mapping) = self.map.mapping(addr) else {
-            self.latch(addr, BusAccess::Write(value), BusFaultKind::Unmapped);
-            return;
-        };
-        let offset = addr.wrapping_sub(mapping.start);
-        match mapping.kind {
-            RegionKind::Ram(id) => {
-                self.map.rams[usize::from(id.0)][usize::from(offset)] = value;
-            }
-            RegionKind::BankSwitch(index) => {
-                let switch = &mut self.map.bank_switches[usize::from(index)];
-                switch.latch = value & switch.config.mask;
-                let bank = usize::from(switch.latch >> switch.config.shift);
-                self.map.banked_roms[usize::from(switch.bank.0)].set_bank(bank);
-            }
-            RegionKind::Device(id) => {
-                if let Err(fault) = self.map.devices[usize::from(id.0)].write_checked(offset, value)
+        match self.map.mapping(addr) {
+            Page::Unmapped => self.latch(addr, BusAccess::Write(value), BusFaultKind::Unmapped),
+            Page::Mixed(_) => unreachable!(),
+            Page::Ram(bias) => self.map.ram_data[usize::from(addr.wrapping_add(bias))] = value,
+            Page::BankSwitch(index) => self.map.write_bank_switch(index, value),
+            Page::Device { id, start } => {
+                if let Err(fault) = self.map.devices[usize::from(id.0)]
+                    .write_checked(addr.wrapping_sub(start), value)
                 {
                     self.latch(
                         addr,
@@ -541,7 +603,7 @@ impl<D: BusDevice> Memory for FaultGuard<'_, D> {
                     );
                 }
             }
-            RegionKind::FixedRom(_) | RegionKind::BankedRom(_) => {
+            Page::FixedRom(_) | Page::RomView { .. } | Page::BankedRom { .. } => {
                 if self.fault_on_rom_writes {
                     self.latch(addr, BusAccess::Write(value), BusFaultKind::ReadOnly);
                 }

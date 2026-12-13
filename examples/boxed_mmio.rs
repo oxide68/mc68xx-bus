@@ -2,10 +2,9 @@
 //! Peeking leaves the input byte available. Reading consumes it, and writing
 //! sends a lowercase copy to the output port.
 //!
-//! Run with `cargo run -p mc6809-bus --example boxed_mmio`.
+//! Run with `cargo run -p mc68xx-bus --example boxed_mmio`.
 
-use mc6809_bus::{BusDevice, BusError, MemoryMap, MemoryMapBuilder};
-use mc6809_core::Memory;
+use mc68xx_bus::{BusDevice, BusError, MemoryMap, MemoryMapBuilder};
 
 struct InputPort(Option<u8>);
 

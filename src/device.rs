@@ -1,4 +1,4 @@
-use mc6809_core::BusSignals;
+use crate::BusSignals;
 
 /// Index of a bus device in the map built by the originating builder.
 ///

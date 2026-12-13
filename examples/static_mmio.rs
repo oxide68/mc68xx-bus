@@ -2,10 +2,11 @@
 //! The CPU reads the switches, ticks the bus after each instruction, and
 //! acknowledges the timer IRQ by reading its register in the interrupt handler.
 //!
-//! Run with `cargo run -p mc6809-bus --example static_mmio`.
+//! Run with `cargo run -p mc68xx-bus --features mc6809 --example static_mmio`.
 
-use mc6809_bus::{BusDevice, BusError, MemoryMap, MemoryMapBuilder, RomImage};
-use mc6809_core::{BusSignals, Clocked, Cpu, Memory};
+use mc68xx_bus::BusSignals;
+use mc68xx_bus::{BusDevice, BusError, MemoryMap, MemoryMapBuilder, RomImage};
+use mc6809_core::Cpu;
 
 enum BoardDevice {
     DipSwitches(u8),
@@ -59,8 +60,8 @@ impl BusDevice for BoardDevice {
 
 fn step(cpu: &mut Cpu, bus: &mut MemoryMap<BoardDevice>) -> BusSignals {
     let cycles = cpu.step(bus);
-    let pins = bus.tick(cycles);
-    cpu.apply_signals(pins);
+    let pins = bus.tick_devices(cycles);
+    cpu.apply_signals(pins.into());
     pins
 }
 
@@ -101,7 +102,7 @@ fn main() -> Result<(), BusError> {
     let mut bus = builder.build();
     let mut cpu = Cpu::new();
     bus.reset();
-    cpu.apply_signals(bus.tick(0));
+    cpu.apply_signals(bus.tick_devices(0).into());
     cpu.reset(&mut bus);
 
     for _ in 0..4 {
@@ -111,7 +112,7 @@ fn main() -> Result<(), BusError> {
     assert_eq!(step(&mut cpu, &mut bus), BusSignals::IRQ);
     assert_eq!(cpu.registers().a(), 0x5A);
     assert_eq!(bus.peek(0x8000), 1);
-    assert_eq!(bus.tick(0), BusSignals::IRQ); // A debugger peek leaves IRQ asserted.
+    assert_eq!(bus.tick_devices(0), BusSignals::IRQ); // A debugger peek leaves IRQ asserted.
 
     assert_eq!(step(&mut cpu, &mut bus), BusSignals::IRQ);
     assert_eq!(cpu.registers().pc, 0xC100);

@@ -1,4 +1,8 @@
-//! A 64 KiB memory map for [`mc6809_core`] with RAM, ROM, banking, and MMIO.
+//! A 64 KiB memory map for 8-bit MC68xx boards with RAM, ROM, banking, and MMIO.
+//!
+//! No CPU is required. Enable `mc6801`, `mc6809`, or both for the corresponding
+//! core Memory and Clocked implementations. Use [`MemoryMap::tick_devices`]
+//! for raw bus signals or the chosen core’s Clocked::tick for CPU signals.
 //!
 //! Use [`MemoryMapBuilder`] to register address ranges before running the CPU.
 //! Choose `MemoryMap<()>` for a board without devices, a concrete device type
@@ -13,9 +17,22 @@
 //!
 //! Run the examples from the oxide68 workspace to use its local core patch.
 //!
-//! - `cargo run -p mc6809-bus --example banked_rom` switches ROM banks from CPU code.
-//! - `cargo run -p mc6809-bus --example static_mmio` runs an IRQ timer and DIP switches with enum dispatch.
-//! - `cargo run -p mc6809-bus --example boxed_mmio` maps different device types with `device_boxed`.
+//! - `cargo run -p mc68xx-bus --features mc6809 --example banked_rom` switches ROM banks from CPU code.
+//! - `cargo run -p mc68xx-bus --features mc6809 --example static_mmio` runs an IRQ timer and DIP switches with enum dispatch.
+//! - `cargo run -p mc68xx-bus --example boxed_mmio` maps different device types with `device_boxed`.
+//!
+//! # Address decoding
+//!
+//! [`MemoryMap`] uses the high byte of each address to index a table of 256
+//! pages, each covering 256 bytes. **Mappings can start and end at any byte.**
+//! Pages only guide address lookup. They leave alignment and ROM bank size
+//! up to the board and are independent of the MC6809 direct page
+//! register.
+//!
+//! A single window at `0x4000..=0xbfff` spans 128 full pages. All 128 entries
+//! refer to the same mapping without copying its contents. With a base offset
+//! of zero, an access at `0x8234` selects page `0x82` and reaches offset
+//! `0x4234` within the window. Offsets continue across page boundaries.
 //!
 //! # Custom memory controllers
 //!
@@ -25,8 +42,7 @@
 //! window and fixed ROM in one device. Each socket holds one 32 KiB page.
 //!
 //! ```
-//! use mc6809_bus::{BusDevice, MemoryMapBuilder};
-//! use mc6809_core::Memory;
+//! use mc68xx_bus::{BusDevice, MemoryMapBuilder};
 //!
 //! struct Controller {
 //!     sockets: [Vec<u8>; 3],
@@ -73,9 +89,13 @@
 //! bus.write(0x23ff, 1);
 //! assert_eq!(bus.peek(0xbfff), 0x15);
 //! assert_eq!(bus.read(0xffff), 0x18);
-//! # Ok::<(), mc6809_bus::BusError>(())
+//! # Ok::<(), mc68xx_bus::BusError>(())
 //! ```
 
+#[cfg(any(feature = "mc6801", feature = "mc6809"))]
+mod adapters;
+mod signals;
+pub use signals::BusSignals;
 mod builder;
 mod device;
 mod error;

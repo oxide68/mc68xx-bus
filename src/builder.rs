@@ -16,6 +16,8 @@ struct PendingRegion {
 pub struct MemoryMapBuilder<D: BusDevice = Box<dyn BusDevice>> {
     map: MemoryMap<D>,
     regions: BTreeMap<u16, PendingRegion>,
+    ram_data: Vec<u8>,
+    rom_data: Vec<u8>,
 }
 
 impl<D: BusDevice> fmt::Debug for MemoryMapBuilder<D> {
@@ -40,6 +42,8 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         Self {
             map: MemoryMap::empty(),
             regions: BTreeMap::new(),
+            ram_data: Vec::new(),
+            rom_data: Vec::new(),
         }
     }
 
@@ -56,16 +60,24 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
     /// Map a zero-initialized RAM region and return a handle for direct slice access.
     pub fn ram_with_id(&mut self, range: RangeInclusive<u16>) -> Result<RamId, BusError> {
         let len = self.validate_range(&range)?;
-        let id = RamId(self.map.rams.len() as u16);
-        self.map.rams.push(vec![0; len]);
+        let id = RamId(self.map.ram_ranges.len() as u16);
+        let start = self.ram_data.len();
+        self.ram_data.resize(start + len, 0);
+        self.map.ram_ranges.push(start..start + len);
         self.register(range, RegionKind::Ram(id));
         Ok(id)
     }
 
     /// Register a ROM image once so it can be shared by fixed and banked views.
     pub fn rom(&mut self, rom: RomImage) -> RomId {
-        let id = RomId(self.map.roms.len());
-        self.map.roms.push(rom);
+        let id = RomId(self.map.rom_ranges.len());
+        let start = self.rom_data.len();
+        if self.rom_data.is_empty() {
+            self.rom_data = rom.into_bytes();
+        } else {
+            self.rom_data.extend_from_slice(rom.as_slice());
+        }
+        self.map.rom_ranges.push(start..self.rom_data.len());
         id
     }
 
@@ -82,10 +94,10 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
             });
         }
         let rom_id = self.rom(rom);
+        let rom_base = self.map.rom_ranges[rom_id.0].start;
         let index = self.map.fixed_roms.len() as u16;
         self.map.fixed_roms.push(FixedRomView {
-            rom: rom_id,
-            base_offset: 0,
+            base_offset: rom_base,
         });
         self.register(range, RegionKind::FixedRom(index));
         Ok(self)
@@ -99,23 +111,23 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         offset: usize,
     ) -> Result<&mut Self, BusError> {
         let window_size = self.validate_range(&range)?;
-        let Some(image) = self.map.roms.get(rom.0) else {
+        let Some(rom_range) = self.map.rom_ranges.get(rom.0).cloned() else {
             return Err(BusError::InvalidRomId(rom));
         };
+        let rom_len = rom_range.len();
         if offset
             .checked_add(window_size)
-            .is_none_or(|end| end > image.len())
+            .is_none_or(|end| end > rom_len)
         {
             return Err(BusError::InvalidRomView {
-                rom_size: image.len(),
+                rom_size: rom_len,
                 offset,
                 window_size,
             });
         }
         let index = self.map.fixed_roms.len() as u16;
         self.map.fixed_roms.push(FixedRomView {
-            rom,
-            base_offset: offset,
+            base_offset: rom_range.start + offset,
         });
         self.register(range, RegionKind::FixedRom(index));
         Ok(self)
@@ -142,13 +154,15 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         let window_size = self.validate_range(&range)?;
         let bank_count = validate_bank_params(rom.len(), bank_size, window_size, initial_bank)?;
         let rom_id = self.rom(rom);
+        let rom_base = self.map.rom_ranges[rom_id.0].start;
         let id = BankId(self.map.banked_roms.len() as u16);
         self.map.banked_roms.push(BankedRom {
-            rom: rom_id,
+            rom_base,
             bank_size,
             bank_count,
             initial_bank,
             active_bank: initial_bank,
+            active_base: rom_base + initial_bank * bank_size,
         });
         self.register(range, RegionKind::BankedRom(id));
         Ok(id)
@@ -173,17 +187,19 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         initial_bank: usize,
     ) -> Result<BankId, BusError> {
         let window_size = self.validate_range(&range)?;
-        let Some(image) = self.map.roms.get(rom.0) else {
+        let Some(rom_range) = self.map.rom_ranges.get(rom.0).cloned() else {
             return Err(BusError::InvalidRomId(rom));
         };
-        let bank_count = validate_bank_params(image.len(), bank_size, window_size, initial_bank)?;
+        let bank_count =
+            validate_bank_params(rom_range.len(), bank_size, window_size, initial_bank)?;
         let id = BankId(self.map.banked_roms.len() as u16);
         self.map.banked_roms.push(BankedRom {
-            rom,
+            rom_base: rom_range.start,
             bank_size,
             bank_count,
             initial_bank,
             active_bank: initial_bank,
+            active_base: rom_range.start + initial_bank * bank_size,
         });
         self.register(range, RegionKind::BankedRom(id));
         Ok(id)
@@ -281,6 +297,8 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
 
     /// Finalize the page table and sample device tick participation.
     pub fn build(mut self) -> MemoryMap<D> {
+        self.map.ram_data = self.ram_data.into_boxed_slice();
+        self.map.rom_data = self.rom_data.into_boxed_slice();
         for (start, region) in self.regions {
             self.map
                 .install_region(start, region.end, region.effective_start, region.kind);

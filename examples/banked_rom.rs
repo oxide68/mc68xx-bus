@@ -3,10 +3,10 @@
 //! with a single bank-select address can use `bank_switch_at`.
 //! Reset restores the initial bank and clears the latch while preserving RAM.
 //!
-//! Run with `cargo run -p mc6809-bus --example banked_rom`.
+//! Run with `cargo run -p mc68xx-bus --features mc6809 --example banked_rom`.
 
-use mc6809_bus::{BankSwitchConfig, BusError, MemoryMapBuilder, RomImage};
-use mc6809_core::{Cpu, Memory};
+use mc68xx_bus::{BankSwitchConfig, BusError, MemoryMapBuilder, RomImage};
+use mc6809_core::Cpu;
 
 fn main() -> Result<(), BusError> {
     let mut builder = MemoryMapBuilder::<()>::new();

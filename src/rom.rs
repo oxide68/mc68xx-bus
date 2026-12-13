@@ -25,6 +25,10 @@ impl RomImage {
         self.data.is_empty()
     }
 
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.data
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.data
     }
@@ -87,26 +91,27 @@ impl BankSwitchConfig {
 
 #[derive(Clone, Copy)]
 pub(crate) struct FixedRomView {
-    pub rom: RomId,
     pub base_offset: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct BankedRom {
-    pub rom: RomId,
+    pub rom_base: usize,
     pub bank_size: usize,
     pub bank_count: usize,
     pub initial_bank: usize,
     pub active_bank: usize,
+    pub active_base: usize,
 }
 
 impl BankedRom {
     pub fn set_bank(&mut self, bank: usize) {
         self.active_bank = bank % self.bank_count;
+        self.active_base = self.rom_base + self.active_bank * self.bank_size;
     }
 
-    pub fn byte_offset(&self, offset: u16) -> usize {
-        self.active_bank * self.bank_size + usize::from(offset)
+    pub fn reset(&mut self) {
+        self.set_bank(self.initial_bank);
     }
 }
 

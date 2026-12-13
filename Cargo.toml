@@ -1,8 +1,25 @@
 [package]
-name = "mc6809-bus"
+name = "mc68xx-bus"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+mc6801 = ["dep:mc6801-core"]
+mc6809 = ["dep:mc6809-core"]
+
 [dependencies]
-# The required peek and pin APIs currently come from oxide68's local core patch.
-mc6809-core = "0.4"
+mc6801-core = { version = "0.2", optional = true }
+mc6809-core = { version = "0.4", optional = true }
+
+[[example]]
+name = "banked_rom"
+required-features = ["mc6809"]
+
+[[example]]
+name = "static_mmio"
+required-features = ["mc6809"]
+
+[[bench]]
+name = "dispatch"
+harness = false

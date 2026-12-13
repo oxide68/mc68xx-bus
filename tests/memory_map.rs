@@ -1,8 +1,10 @@
-use mc6809_bus::{
+use mc68xx_bus::BusSignals;
+use mc68xx_bus::{
     BankId, BankSwitchConfig, BusAccess, BusDevice, BusError, BusFault, BusFaultKind, DeviceFault,
     DeviceId, MemoryMap, MemoryMapBuilder, RamId, RomId, RomImage,
 };
-use mc6809_core::{BusSignals, Clocked, Cpu, Memory};
+#[cfg(feature = "mc6809")]
+use mc6809_core::{Clocked, Cpu};
 
 #[derive(Clone, Default)]
 struct Device {
@@ -295,7 +297,7 @@ fn tick_filters_devices_and_delivers_chunk_independent_pin_snapshots() {
     assert_traits::<MemoryMap<()>>();
     assert_traits::<MemoryMap<Device>>();
     assert_eq!(
-        MemoryMapBuilder::<()>::new().build().tick(0),
+        MemoryMapBuilder::<()>::new().build().tick_devices(0),
         BusSignals::EMPTY
     );
 
@@ -333,26 +335,26 @@ fn tick_filters_devices_and_delivers_chunk_independent_pin_snapshots() {
     let mut map = builder.build();
     let mut batched = map.clone();
     let expected = BusSignals::FIRQ | BusSignals::IRQ;
-    assert_eq!(map.tick(0), expected);
+    assert_eq!(map.tick_devices(0), expected);
     assert_eq!(map.device(timer).cycles, 0);
     assert_eq!(map.device(irq).samples, 1);
     for _ in 0..5 {
-        assert_eq!(map.tick(1), expected);
+        assert_eq!(map.tick_devices(1), expected);
     }
-    assert_eq!(batched.tick(5), expected);
+    assert_eq!(batched.tick_devices(5), expected);
     assert_eq!(map.device(timer).cycles, 5);
     assert_eq!(map.device(timer).cycles, batched.device(timer).cycles);
     assert_eq!(map.device(irq).cycles, 0);
     assert_eq!(map.device(passive).samples, 0);
 
     map.device_mut(irq).pins = BusSignals::EMPTY;
-    assert_eq!(map.tick(0), BusSignals::FIRQ);
+    assert_eq!(map.tick_devices(0), BusSignals::FIRQ);
     map.reset();
     for id in [timer, irq, passive] {
         assert_eq!(map.device(id).resets, 1);
         assert_eq!(map.device(id).cycles, 0);
     }
-    assert_eq!(map.tick(0), BusSignals::FIRQ);
+    assert_eq!(map.tick_devices(0), BusSignals::FIRQ);
 }
 
 #[test]
@@ -373,7 +375,7 @@ fn boxed_devices_forward_memory_calls_and_timing() {
     map.write(0x1011, 0xA7);
     assert_eq!(map.read(0x1011), 0xA7);
     assert_eq!(map.device(id).peek(1), 0xA7);
-    assert_eq!(map.tick(0), BusSignals::IRQ);
+    assert_eq!(map.tick_devices(0), BusSignals::IRQ);
     assert_eq!(map.read(0x2000), 0xFF);
     map.reset();
     assert_eq!(map.peek(0x1011), 1);
@@ -421,6 +423,7 @@ fn debug_summarizes_maps_and_builders_with_boxed_devices() {
 }
 
 #[test]
+#[cfg(feature = "mc6809")]
 fn cpu_mmio_write_precedes_the_full_instruction_tick() {
     let mut builder = MemoryMapBuilder::new();
     builder
@@ -450,6 +453,7 @@ fn cpu_mmio_write_precedes_the_full_instruction_tick() {
 }
 
 #[test]
+#[cfg(feature = "mc6809")]
 fn reset_release_fetches_vector_after_the_board_restores_banks() {
     let mut builder = MemoryMapBuilder::new();
     let bank = builder
@@ -485,7 +489,7 @@ fn reset_release_fetches_vector_after_the_board_restores_banks() {
     assert_eq!(map.peek(0xFFFE), 0x12);
 
     map.device_mut(reset).pins = BusSignals::EMPTY;
-    assert_eq!(map.tick(1), BusSignals::EMPTY);
+    assert_eq!(map.tick_devices(1), BusSignals::EMPTY);
     assert_eq!(map.device(reset).cycles, 1);
     map.device_mut(reset).pins_on_reset = Some(BusSignals::RESET);
     map.reset();
@@ -495,7 +499,7 @@ fn reset_release_fetches_vector_after_the_board_restores_banks() {
 
     map.device_mut(reset).pins = BusSignals::EMPTY;
     map.device_mut(reset).pins_on_reset = None;
-    assert_eq!(map.tick(1), BusSignals::EMPTY);
+    assert_eq!(map.tick_devices(1), BusSignals::EMPTY);
     map.reset();
     cpu.apply_signals(map.tick(0));
     assert_eq!(cpu.step(&mut map), 4);
@@ -623,7 +627,7 @@ fn map_device_shares_one_device_across_ranges_with_offsets() {
     assert_eq!(map.peek(0xA000), 0x55);
 
     // Tick and reset still run once for the shared device.
-    assert_eq!(map.tick(7), BusSignals::IRQ);
+    assert_eq!(map.tick_devices(7), BusSignals::IRQ);
     assert_eq!(map.device(dev).samples, 1);
     assert_eq!(map.device(dev).cycles, 7);
     map.reset();
@@ -1109,6 +1113,7 @@ fn fault_guard_reports_device_faults_and_forwards_through_boxed_devices() {
 }
 
 #[test]
+#[cfg(feature = "mc6809")]
 fn fault_guard_suppresses_remaining_bus_effects_mid_cpu_step() {
     let mut builder = MemoryMapBuilder::<()>::new();
     // $0000 is RAM; $FFFF is unmapped. `STD $FFFF` writes A to $FFFF (faults)
@@ -1140,6 +1145,7 @@ fn fault_guard_suppresses_remaining_bus_effects_mid_cpu_step() {
 }
 
 #[test]
+#[cfg(feature = "mc6809")]
 fn fault_guard_suppresses_command_latch_read_after_aliased_device_rejects_high_byte() {
     let mut builder = MemoryMapBuilder::new();
     builder.open_bus(0xFF);
@@ -1225,4 +1231,89 @@ fn devices_disjoint_mut_panics_on_duplicate_handle() {
     let dev = builder.device(0x2000..=0x2000, ()).unwrap();
     let mut map = builder.build();
     let _ = map.devices_disjoint_mut([dev, dev]);
+}
+
+#[cfg(feature = "mc6801")]
+#[test]
+fn mc6801_routes_timer_lines_and_ignores_firq() {
+    use mc6801_core::{BusSignals as Pins, Clocked, Memory};
+    let mut builder = MemoryMapBuilder::new();
+    builder.ram(0..=255).unwrap();
+    let id = builder.add_device(Device {
+        active: true,
+        clocked: true,
+        ..Device::default()
+    });
+    let mut map = builder.build();
+    for (line, pin) in [
+        (BusSignals::NMI, Pins::NMI),
+        (BusSignals::IRQ, Pins::IRQ),
+        (BusSignals::RESET, Pins::RESET),
+        (BusSignals::FIRQ, Pins::default()),
+        (BusSignals::TIMER_OC, Pins::TIMER_OC),
+        (BusSignals::TIMER_OV, Pins::TIMER_OV),
+    ] {
+        map.device_mut(id).pins = line;
+        assert_eq!(Clocked::tick(&mut map, 0), pin);
+    }
+    Memory::write(&mut map, 2, 42);
+    assert_eq!(Memory::peek(&map, 2), 42);
+    let mut guard = map.fault_guard();
+    assert_eq!(Memory::read(&mut guard, 2), 42);
+    Memory::write(&mut guard, 256, 1);
+    assert!(guard.fault().is_some());
+}
+
+#[cfg(feature = "mc6809")]
+#[test]
+fn mc6809_routes_firq_and_ignores_timer_lines() {
+    use mc6809_core::BusSignals as Pins;
+    for (line, pin) in [
+        (BusSignals::NMI, Pins::NMI),
+        (BusSignals::IRQ, Pins::IRQ),
+        (BusSignals::RESET, Pins::RESET),
+        (BusSignals::FIRQ, Pins::FIRQ),
+        (BusSignals::TIMER_OC | BusSignals::TIMER_OV, Pins::default()),
+    ] {
+        assert_eq!(Pins::from(line), pin);
+    }
+}
+
+#[test]
+fn packed_regions_keep_offsets_across_partial_and_full_pages() {
+    let mut builder = MemoryMapBuilder::<()>::new();
+    // Registration order differs from address order. A word at the top of RAM wraps into a different region.
+    let high = builder.ram_with_id(0xfffd..=0xffff).unwrap();
+    let low = builder.ram_with_id(0..=0x100).unwrap();
+    builder
+        .fixed_rom(0x101..=0x103, vec![1, 2, 3].into())
+        .unwrap();
+    let bytes: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    let image = builder.rom(bytes.clone().into());
+    builder.fixed_rom_view(0x104..=0x303, image, 17).unwrap();
+    let bank = builder
+        .banked_rom_view_with_initial(0x304..=0x503, image, 512, 1)
+        .unwrap();
+    let mut bus = builder.build();
+
+    bus.write_word(0xffff, 0x1234);
+    assert_eq!(bus.ram(high), &[0, 0, 0x12]);
+    assert_eq!(bus.ram(low)[0], 0x34);
+    assert_eq!(bus.rom(image), bytes);
+    for selected in [1, 0, 1] {
+        if selected == 0 {
+            bus.set_bank(bank, 0);
+        } else {
+            bus.reset();
+        }
+        let mut guard = bus.fault_guard();
+        for offset in 0..512u16 {
+            assert_eq!(guard.read(0x104 + offset), bytes[17 + usize::from(offset)]);
+            assert_eq!(
+                guard.read(0x304 + offset),
+                bytes[512 * selected + usize::from(offset)]
+            );
+        }
+        assert_eq!(guard.fault(), None);
+    }
 }
