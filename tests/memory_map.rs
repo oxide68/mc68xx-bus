@@ -1,6 +1,6 @@
 use mc6809_bus::{
-    BankId, BankSwitchConfig, BusAccess, BusError, BusFault, BusFaultKind, DeviceFault, DeviceId,
-    IoDevice, MemoryMap, MemoryMapBuilder, RamId, RomId, RomImage,
+    BankId, BankSwitchConfig, BusAccess, BusDevice, BusError, BusFault, BusFaultKind, DeviceFault,
+    DeviceId, MemoryMap, MemoryMapBuilder, RamId, RomId, RomImage,
 };
 use mc6809_core::{BusSignals, Clocked, Cpu, Memory};
 
@@ -17,7 +17,7 @@ struct Device {
     last_write: Option<(u16, u8)>,
 }
 
-impl IoDevice for Device {
+impl BusDevice for Device {
     fn read(&mut self, offset: u16) -> u8 {
         self.reads += 1;
         self.peek(offset)
@@ -85,8 +85,8 @@ fn mixed_and_full_pages_preserve_region_offsets() {
             RomImage::from_bytes((0..259).map(|offset| offset as u8).collect::<Vec<_>>()),
         )
         .unwrap();
-    let dev = builder.io(0x80FE..=0x8101, Device::default()).unwrap();
-    let full_dev = builder.io(0xA0FF..=0xA200, Device::default()).unwrap();
+    let dev = builder.device(0x80FE..=0x8101, Device::default()).unwrap();
+    let full_dev = builder.device(0xA0FF..=0xA200, Device::default()).unwrap();
     let mut map = builder.build();
 
     assert_eq!(map.read(0x8000), 0xE7);
@@ -186,7 +186,7 @@ fn empty_ranges_are_rejected_eagerly_by_every_mapping_method() {
         .banked_rom(0..=0, RomImage::from_bytes([0x77]), 1)
         .unwrap();
     let rom_id = builder.rom(RomImage::from_bytes([0x55]));
-    let dev = builder.io(0x10..=0x10, ()).unwrap();
+    let dev = builder.device(0x10..=0x10, ()).unwrap();
     let mut exhausted = u16::MAX..=u16::MAX;
     assert_eq!(exhausted.next(), Some(u16::MAX));
 
@@ -202,7 +202,7 @@ fn empty_ranges_are_rejected_eagerly_by_every_mapping_method() {
         is_invalid(builder.ram_with_id(range.clone()).err());
         is_invalid(builder.fixed_rom_view(range.clone(), rom_id, 0).err());
         is_invalid(builder.banked_rom_view(range.clone(), rom_id, 1).err());
-        is_invalid(builder.io_alias(range.clone(), dev, 0).err());
+        is_invalid(builder.map_device(range.clone(), dev, 0).err());
         is_invalid(
             builder
                 .fixed_rom(range.clone(), RomImage::from_bytes([]))
@@ -218,7 +218,7 @@ fn empty_ranges_are_rejected_eagerly_by_every_mapping_method() {
                 .bank_switch(range.clone(), bank, BankSwitchConfig::write_only(0))
                 .err(),
         );
-        is_invalid(builder.io(range.clone(), ()).err());
+        is_invalid(builder.device(range.clone(), ()).err());
     }
 }
 
@@ -226,7 +226,7 @@ fn empty_ranges_are_rejected_eagerly_by_every_mapping_method() {
 fn eager_validation_leaves_builder_usable_after_errors() {
     let mut builder = MemoryMapBuilder::<()>::new();
     builder.ram(0x100..=0x1FF).unwrap();
-    builder.io(0x301..=0x301, ()).unwrap();
+    builder.device(0x301..=0x301, ()).unwrap();
     assert!(matches!(
         builder
             .fixed_rom(0x100..=0x100, RomImage::from_bytes([0]))
@@ -301,7 +301,7 @@ fn tick_filters_devices_and_delivers_chunk_independent_pin_snapshots() {
 
     let mut builder = MemoryMapBuilder::new();
     let timer = builder
-        .io(
+        .device(
             0..=0,
             Device {
                 active: true,
@@ -312,7 +312,7 @@ fn tick_filters_devices_and_delivers_chunk_independent_pin_snapshots() {
         )
         .unwrap();
     let irq = builder
-        .io(
+        .device(
             1..=1,
             Device {
                 active: true,
@@ -322,7 +322,7 @@ fn tick_filters_devices_and_delivers_chunk_independent_pin_snapshots() {
         )
         .unwrap();
     let passive = builder
-        .io(
+        .device(
             2..=2,
             Device {
                 pins: BusSignals::NMI,
@@ -359,7 +359,7 @@ fn tick_filters_devices_and_delivers_chunk_independent_pin_snapshots() {
 fn boxed_devices_forward_memory_calls_and_timing() {
     let mut builder = MemoryMapBuilder::new();
     let id = builder
-        .io_boxed(
+        .device_boxed(
             0x1010..=0x1011,
             Device {
                 active: true,
@@ -368,7 +368,7 @@ fn boxed_devices_forward_memory_calls_and_timing() {
             },
         )
         .unwrap();
-    builder.io(0x2000..=0x2000, Box::new(())).unwrap();
+    builder.device(0x2000..=0x2000, Box::new(())).unwrap();
     let mut map: MemoryMap = builder.build();
     map.write(0x1011, 0xA7);
     assert_eq!(map.read(0x1011), 0xA7);
@@ -384,8 +384,8 @@ fn boxed_devices_preserve_send_and_sync_bounds() {
     fn assert_send<T: Send>() {}
     fn assert_send_sync<T: Send + Sync>() {}
 
-    assert_send::<MemoryMap<Box<dyn IoDevice + Send>>>();
-    assert_send_sync::<MemoryMap<Box<dyn IoDevice + Send + Sync>>>();
+    assert_send::<MemoryMap<Box<dyn BusDevice + Send>>>();
+    assert_send_sync::<MemoryMap<Box<dyn BusDevice + Send + Sync>>>();
     assert_send_sync::<MemoryMap<Box<Device>>>();
 }
 
@@ -394,7 +394,7 @@ fn debug_summarizes_maps_and_builders_with_boxed_devices() {
     let mut builder = MemoryMapBuilder::new();
     builder.open_bus(0xE7).ram(0..=0xFF).unwrap();
     builder
-        .io_boxed(
+        .device_boxed(
             0x100..=0x100,
             Device {
                 active: true,
@@ -427,7 +427,7 @@ fn cpu_mmio_write_precedes_the_full_instruction_tick() {
         .fixed_rom(0x1000..=0x1002, RomImage::from_bytes([0xB7, 0x20, 0x00])) // STA $2000
         .unwrap();
     let timer = builder
-        .io(
+        .device(
             0x2000..=0x2000,
             Device {
                 active: true,
@@ -461,7 +461,7 @@ fn reset_release_fetches_vector_after_the_board_restores_banks() {
         )
         .unwrap();
     let reset = builder
-        .io(
+        .device(
             0..=0,
             Device {
                 active: true,
@@ -561,10 +561,10 @@ fn foreign_rom_id() -> RomId {
 }
 
 #[test]
-fn io_alias_shares_one_device_across_ranges_with_offsets() {
+fn map_device_shares_one_device_across_ranges_with_offsets() {
     let mut builder = MemoryMapBuilder::new();
     let dev = builder
-        .io(
+        .device(
             0x3FBC..=0x3FBF,
             Device {
                 active: true,
@@ -575,25 +575,25 @@ fn io_alias_shares_one_device_across_ranges_with_offsets() {
         )
         .unwrap();
     // Mirror the same 4 registers at offset 0.
-    builder.io_alias(0x3FC0..=0x3FC3, dev, 0).unwrap();
+    builder.map_device(0x3FC0..=0x3FC3, dev, 0).unwrap();
     // Window where base_offset > start (exercises wrapping_sub) and spans a page boundary.
-    builder.io_alias(0x00FE..=0x0101, dev, 0x1000).unwrap();
+    builder.map_device(0x00FE..=0x0101, dev, 0x1000).unwrap();
     // Full-page aliased window.
-    builder.io_alias(0x9000..=0x90FF, dev, 0x2000).unwrap();
+    builder.map_device(0x9000..=0x90FF, dev, 0x2000).unwrap();
     // Maximum valid u16 offset on a 1-byte window.
-    builder.io_alias(0xA000..=0xA000, dev, u16::MAX).unwrap();
+    builder.map_device(0xA000..=0xA000, dev, u16::MAX).unwrap();
 
     // Reject unknown DeviceId and overflowing offsets without corrupting the builder.
     let foreign_dev = MemoryMapBuilder::<Device>::new()
-        .io(0..=0, Device::default())
+        .device(0..=0, Device::default())
         .unwrap();
     let mut empty_builder = MemoryMapBuilder::<Device>::new();
     assert!(matches!(
-        empty_builder.io_alias(0..=0, foreign_dev, 0),
+        empty_builder.map_device(0..=0, foreign_dev, 0),
         Err(BusError::InvalidDeviceId(id)) if id == foreign_dev
     ));
     assert!(matches!(
-        builder.io_alias(0xB000..=0xB001, dev, u16::MAX),
+        builder.map_device(0xB000..=0xB001, dev, u16::MAX),
         Err(BusError::InvalidDeviceOffset {
             base_offset: u16::MAX,
             window_size: 2,
@@ -710,7 +710,7 @@ fn try_access_methods_distinguish_mapped_from_unmapped() {
     builder
         .bank_switch_at(0x3FFC, bank, BankSwitchConfig::write_only(0x01))
         .unwrap();
-    let dev = builder.io(0x2000..=0x2000, Device::default()).unwrap();
+    let dev = builder.device(0x2000..=0x2000, Device::default()).unwrap();
 
     let mut map = builder.build();
 
@@ -738,7 +738,7 @@ fn try_access_methods_distinguish_mapped_from_unmapped() {
     assert!(map.try_write(0x3FFC, 1));
     assert_eq!(map.try_peek(0x4000), Some(0x22));
 
-    // Mapped IoDevice: try_peek is side-effect-free, try_read applies side effects.
+    // Mapped BusDevice: try_peek is side-effect-free, try_read applies side effects.
     assert!(map.try_write(0x2000, 0xAB));
     assert_eq!(map.try_peek(0x2000), Some(0xAB));
     assert_eq!(map.device(dev).reads, 0);
@@ -759,7 +759,7 @@ fn foreign_bank_id() -> BankId {
 }
 
 fn foreign_device_id() -> DeviceId {
-    MemoryMapBuilder::<()>::new().io(0..=0, ()).unwrap()
+    MemoryMapBuilder::<()>::new().device(0..=0, ()).unwrap()
 }
 
 #[test]
@@ -824,7 +824,7 @@ struct StrictDevice {
     last_rejected_offset: Option<u16>,
 }
 
-impl IoDevice for StrictDevice {
+impl BusDevice for StrictDevice {
     fn read(&mut self, _offset: u16) -> u8 {
         self.reads += 1;
         self.value
@@ -876,7 +876,7 @@ fn fault_guard_latches_first_fault_and_suppresses_later_effects() {
     builder
         .bank_switch_at(0x3FFC, bank, BankSwitchConfig::read_write(0x01))
         .unwrap();
-    let dev = builder.io(0x2000..=0x2000, Device::default()).unwrap();
+    let dev = builder.device(0x2000..=0x2000, Device::default()).unwrap();
     let mut map = builder.build();
 
     // Unmapped read latches first fault and suppresses subsequent RAM, bank, and device effects.
@@ -1003,7 +1003,7 @@ fn fault_guard_reports_device_faults_and_forwards_through_boxed_devices() {
     let mut builder = MemoryMapBuilder::new();
     builder.open_bus(0xFF);
     let dev = builder
-        .io(0x2000..=0x2002, StrictDevice::default())
+        .device(0x2000..=0x2002, StrictDevice::default())
         .unwrap();
     let mut map = builder.build();
 
@@ -1070,10 +1070,10 @@ fn fault_guard_reports_device_faults_and_forwards_through_boxed_devices() {
     }
     assert_eq!(map.device(dev).last_rejected_offset, Some(2));
 
-    // Boxed dispatch: `IoDevice for Box<T>` must forward both checked hooks.
+    // Boxed dispatch: `BusDevice for Box<T>` must forward both checked hooks.
     let mut boxed_builder = MemoryMapBuilder::new();
     let boxed_id = boxed_builder
-        .io_boxed(0x2000..=0x2002, StrictDevice::default())
+        .device_boxed(0x2000..=0x2002, StrictDevice::default())
         .unwrap();
     let mut boxed_map: MemoryMap = boxed_builder.build();
     {
@@ -1148,12 +1148,12 @@ fn fault_guard_suppresses_command_latch_read_after_aliased_device_rejects_high_b
         .unwrap();
     // Primary mapping at $2000 (offset 0), aliased at $2FFF with offset 1 (write-only).
     let aliased = builder
-        .io(0x2000..=0x2000, StrictDevice::default())
+        .device(0x2000..=0x2000, StrictDevice::default())
         .unwrap();
-    builder.io_alias(0x2FFF..=0x2FFF, aliased, 1).unwrap();
+    builder.map_device(0x2FFF..=0x2FFF, aliased, 1).unwrap();
     // Command latch at $3000 (offset 0, readable with side effect incrementing `reads`).
     let command_latch = builder
-        .io(
+        .device(
             0x3000..=0x3000,
             StrictDevice {
                 value: 0x5A,
@@ -1188,9 +1188,9 @@ fn fault_guard_suppresses_command_latch_read_after_aliased_device_rejects_high_b
 #[test]
 fn devices_disjoint_mut_borrows_distinct_devices_in_requested_order() {
     let mut builder = MemoryMapBuilder::new();
-    let first = builder.io(0x2000..=0x2000, Device::default()).unwrap();
-    let second = builder.io(0x2001..=0x2001, Device::default()).unwrap();
-    let third = builder.io(0x2002..=0x2002, Device::default()).unwrap();
+    let first = builder.device(0x2000..=0x2000, Device::default()).unwrap();
+    let second = builder.device(0x2001..=0x2001, Device::default()).unwrap();
+    let third = builder.device(0x2002..=0x2002, Device::default()).unwrap();
     let mut map = builder.build();
 
     let [] = map.devices_disjoint_mut([]);
@@ -1210,11 +1210,11 @@ fn devices_disjoint_mut_borrows_distinct_devices_in_requested_order() {
 #[should_panic(expected = "DeviceId is out of bounds for this MemoryMap")]
 fn devices_disjoint_mut_panics_on_out_of_bounds_handle() {
     let mut builder = MemoryMapBuilder::<()>::new();
-    let valid = builder.io(0x2000..=0x2000, ()).unwrap();
+    let valid = builder.device(0x2000..=0x2000, ()).unwrap();
     let mut map = builder.build();
     let mut other = MemoryMapBuilder::<()>::new();
-    other.io(0..=0, ()).unwrap();
-    let out_of_bounds = other.io(1..=1, ()).unwrap();
+    other.device(0..=0, ()).unwrap();
+    let out_of_bounds = other.device(1..=1, ()).unwrap();
     let _ = map.devices_disjoint_mut([valid, out_of_bounds]);
 }
 
@@ -1222,7 +1222,7 @@ fn devices_disjoint_mut_panics_on_out_of_bounds_handle() {
 #[should_panic(expected = "DeviceId appears more than once in devices_disjoint_mut")]
 fn devices_disjoint_mut_panics_on_duplicate_handle() {
     let mut builder = MemoryMapBuilder::<()>::new();
-    let dev = builder.io(0x2000..=0x2000, ()).unwrap();
+    let dev = builder.device(0x2000..=0x2000, ()).unwrap();
     let mut map = builder.build();
     let _ = map.devices_disjoint_mut([dev, dev]);
 }

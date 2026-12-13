@@ -3,7 +3,7 @@ use std::fmt;
 use mc6809_core::{BusSignals, Clocked, Memory};
 
 use crate::{
-    BankId, DeviceFault, DeviceId, IoDevice, RomId, RomImage,
+    BankId, BusDevice, DeviceFault, DeviceId, RomId, RomImage,
     rom::{BankSwitchState, BankedRom, FixedRomView},
 };
 
@@ -43,12 +43,12 @@ pub(crate) enum RegionKind {
     FixedRom(u16),
     BankedRom(BankId),
     BankSwitch(u16),
-    Io(DeviceId),
+    Device(DeviceId),
 }
 
 /// A page-dispatched 6809 address space with optional memory-mapped peripherals.
 #[derive(Clone)]
-pub struct MemoryMap<D: IoDevice = Box<dyn IoDevice>> {
+pub struct MemoryMap<D: BusDevice = Box<dyn BusDevice>> {
     pages: [Page; 256],
     sub_pages: Vec<Vec<SubRegion>>,
     pub(crate) rams: Vec<Vec<u8>>,
@@ -61,7 +61,7 @@ pub struct MemoryMap<D: IoDevice = Box<dyn IoDevice>> {
     pub(crate) open_bus: u8,
 }
 
-impl<D: IoDevice> fmt::Debug for MemoryMap<D> {
+impl<D: BusDevice> fmt::Debug for MemoryMap<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryMap")
             .field("ram_regions", &self.rams.len())
@@ -76,7 +76,7 @@ impl<D: IoDevice> fmt::Debug for MemoryMap<D> {
     }
 }
 
-impl<D: IoDevice> MemoryMap<D> {
+impl<D: BusDevice> MemoryMap<D> {
     pub(crate) fn empty() -> Self {
         Self {
             pages: [Page::Unmapped; 256],
@@ -268,8 +268,8 @@ impl<D: IoDevice> MemoryMap<D> {
     /// Wrap this map in a step-scoped [`FaultGuard`] that latches the first bus
     /// fault and suppresses all remaining bus effects until the guard is consumed.
     ///
-    /// Guarded accesses invoke [`IoDevice::read_checked`] and
-    /// [`IoDevice::write_checked`], classify unmapped addresses, and reject
+    /// Guarded accesses invoke [`BusDevice::read_checked`] and
+    /// [`BusDevice::write_checked`], classify unmapped addresses, and reject
     /// reads from write-only bank-switch latches. Writes to built-in ROM regions
     /// remain ignored no-ops unless [`FaultGuard::fault_on_rom_writes`] is
     /// enabled.
@@ -290,7 +290,7 @@ impl<D: IoDevice> MemoryMap<D> {
         let mapping = self.mapping(addr)?;
         let offset = addr.wrapping_sub(mapping.start);
         Some(match mapping.kind {
-            RegionKind::Io(id) => self.devices[usize::from(id.0)].read(offset),
+            RegionKind::Device(id) => self.devices[usize::from(id.0)].read(offset),
             kind => self.peek_mapped(kind, offset),
         })
     }
@@ -325,7 +325,7 @@ impl<D: IoDevice> MemoryMap<D> {
                 let bank = usize::from(switch.latch >> switch.config.shift);
                 self.banked_roms[usize::from(switch.bank.0)].set_bank(bank);
             }
-            RegionKind::Io(id) => {
+            RegionKind::Device(id) => {
                 self.devices[usize::from(id.0)].write(offset, value);
             }
             RegionKind::FixedRom(_) | RegionKind::BankedRom(_) => {}
@@ -368,12 +368,12 @@ impl<D: IoDevice> MemoryMap<D> {
                     self.open_bus
                 }
             }
-            RegionKind::Io(id) => self.devices[usize::from(id.0)].peek(offset),
+            RegionKind::Device(id) => self.devices[usize::from(id.0)].peek(offset),
         }
     }
 }
 
-impl<D: IoDevice> Memory for MemoryMap<D> {
+impl<D: BusDevice> Memory for MemoryMap<D> {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
         self.try_read(addr).unwrap_or(self.open_bus)
@@ -390,7 +390,7 @@ impl<D: IoDevice> Memory for MemoryMap<D> {
     }
 }
 
-impl<D: IoDevice> Clocked for MemoryMap<D> {
+impl<D: BusDevice> Clocked for MemoryMap<D> {
     fn tick(&mut self, cycles: u64) -> BusSignals {
         let mut signals = BusSignals::EMPTY;
         for &index in &self.active_devices {
@@ -416,7 +416,7 @@ pub enum BusFaultKind {
     WriteOnly,
     /// A write targeted a read-only built-in ROM region with `fault_on_rom_writes` enabled.
     ReadOnly,
-    /// A mapped I/O device rejected the access.
+    /// A mapped bus device rejected the access.
     Device { id: DeviceId, fault: DeviceFault },
 }
 
@@ -430,13 +430,13 @@ pub struct BusFault {
 
 /// Step-scoped [`Memory`] wrapper that latches the first bus fault and suppresses
 /// all subsequent bus effects until consumed via [`FaultGuard::into_fault`].
-pub struct FaultGuard<'a, D: IoDevice = Box<dyn IoDevice>> {
+pub struct FaultGuard<'a, D: BusDevice = Box<dyn BusDevice>> {
     map: &'a mut MemoryMap<D>,
     fault: Option<BusFault>,
     fault_on_rom_writes: bool,
 }
 
-impl<D: IoDevice> fmt::Debug for FaultGuard<'_, D> {
+impl<D: BusDevice> fmt::Debug for FaultGuard<'_, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FaultGuard")
             .field("fault", &self.fault)
@@ -445,7 +445,7 @@ impl<D: IoDevice> fmt::Debug for FaultGuard<'_, D> {
     }
 }
 
-impl<D: IoDevice> FaultGuard<'_, D> {
+impl<D: BusDevice> FaultGuard<'_, D> {
     /// Configure whether writes to built-in fixed and banked ROM regions latch
     /// [`BusFaultKind::ReadOnly`].
     ///
@@ -472,7 +472,7 @@ impl<D: IoDevice> FaultGuard<'_, D> {
     }
 }
 
-impl<D: IoDevice> Memory for FaultGuard<'_, D> {
+impl<D: BusDevice> Memory for FaultGuard<'_, D> {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
         if self.fault.is_some() {
@@ -493,13 +493,15 @@ impl<D: IoDevice> Memory for FaultGuard<'_, D> {
                     self.map.open_bus
                 }
             }
-            RegionKind::Io(id) => match self.map.devices[usize::from(id.0)].read_checked(offset) {
-                Ok(value) => value,
-                Err(fault) => {
-                    self.latch(addr, BusAccess::Read, BusFaultKind::Device { id, fault });
-                    self.map.open_bus
+            RegionKind::Device(id) => {
+                match self.map.devices[usize::from(id.0)].read_checked(offset) {
+                    Ok(value) => value,
+                    Err(fault) => {
+                        self.latch(addr, BusAccess::Read, BusFaultKind::Device { id, fault });
+                        self.map.open_bus
+                    }
                 }
-            },
+            }
             kind => self.map.peek_mapped(kind, offset),
         }
     }
@@ -529,7 +531,7 @@ impl<D: IoDevice> Memory for FaultGuard<'_, D> {
                 let bank = usize::from(switch.latch >> switch.config.shift);
                 self.map.banked_roms[usize::from(switch.bank.0)].set_bank(bank);
             }
-            RegionKind::Io(id) => {
+            RegionKind::Device(id) => {
                 if let Err(fault) = self.map.devices[usize::from(id.0)].write_checked(offset, value)
                 {
                     self.latch(

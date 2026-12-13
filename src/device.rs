@@ -1,13 +1,13 @@
 use mc6809_core::BusSignals;
 
-/// Index of an I/O device in the map built by the originating builder.
+/// Index of a bus device in the map built by the originating builder.
 ///
 /// Using this handle with a different map addresses that map's device at the
 /// same index, or panics if the index is out of bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceId(pub(crate) u16);
 
-/// Reason a peripheral rejected a guarded bus access.
+/// Reason a device rejected a guarded bus access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceFault {
     /// A read targeted a write-only register or port.
@@ -18,31 +18,34 @@ pub enum DeviceFault {
     Rejected,
 }
 
-/// A memory-mapped peripheral with register offsets relative to its mapped start.
-pub trait IoDevice {
-    /// Read a register, applying any device side effects.
+/// A memory-mapped device such as a peripheral, ASIC, or ROM controller.
+///
+/// Each window has its own offset base set by [`crate::MemoryMapBuilder::map_device`].
+/// Implement checked accesses to report device-specific failures to [`crate::FaultGuard`].
+pub trait BusDevice {
+    /// Read a byte, applying any device side effects.
     fn read(&mut self, offset: u16) -> u8;
 
-    /// Inspect a register without side effects.
+    /// Inspect a byte without side effects.
     fn peek(&self, offset: u16) -> u8;
 
-    /// Write a register.
+    /// Write a byte.
     fn write(&mut self, offset: u16, value: u8);
 
-    /// Read a register during a guarded bus access.
+    /// Read a byte during a guarded bus access.
     ///
     /// Implementations that reject an access should return `Err(...)` before
     /// applying normal read side effects. By default this delegates to
-    /// [`IoDevice::read`] and succeeds.
+    /// [`BusDevice::read`] and succeeds.
     fn read_checked(&mut self, offset: u16) -> Result<u8, DeviceFault> {
         Ok(self.read(offset))
     }
 
-    /// Write a register during a guarded bus access.
+    /// Write a byte during a guarded bus access.
     ///
     /// Implementations that reject an access should return `Err(...)` before
     /// applying normal write side effects. By default this delegates to
-    /// [`IoDevice::write`] and succeeds.
+    /// [`BusDevice::write`] and succeeds.
     fn write_checked(&mut self, offset: u16, value: u8) -> Result<(), DeviceFault> {
         self.write(offset, value);
         Ok(())
@@ -68,7 +71,7 @@ pub trait IoDevice {
     }
 }
 
-impl IoDevice for () {
+impl BusDevice for () {
     fn read(&mut self, _offset: u16) -> u8 {
         0xFF
     }
@@ -80,7 +83,7 @@ impl IoDevice for () {
     fn write(&mut self, _offset: u16, _value: u8) {}
 }
 
-impl<T: IoDevice + ?Sized> IoDevice for Box<T> {
+impl<T: BusDevice + ?Sized> BusDevice for Box<T> {
     fn read(&mut self, offset: u16) -> u8 {
         (**self).read(offset)
     }

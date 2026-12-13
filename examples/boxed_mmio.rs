@@ -1,15 +1,15 @@
-//! Map two different peripheral types on the same bus with `io_boxed`.
+//! Map two different peripheral types on the same bus with `device_boxed`.
 //! Peeking leaves the input byte available. Reading consumes it, and writing
 //! sends a lowercase copy to the output port.
 //!
 //! Run with `cargo run -p mc6809-bus --example boxed_mmio`.
 
-use mc6809_bus::{BusError, IoDevice, MemoryMap, MemoryMapBuilder};
+use mc6809_bus::{BusDevice, BusError, MemoryMap, MemoryMapBuilder};
 use mc6809_core::Memory;
 
 struct InputPort(Option<u8>);
 
-impl IoDevice for InputPort {
+impl BusDevice for InputPort {
     fn read(&mut self, _offset: u16) -> u8 {
         self.0.take().unwrap_or(0xFF)
     }
@@ -23,7 +23,7 @@ impl IoDevice for InputPort {
 
 struct OutputPort(u8);
 
-impl IoDevice for OutputPort {
+impl BusDevice for OutputPort {
     fn read(&mut self, offset: u16) -> u8 {
         self.peek(offset)
     }
@@ -39,8 +39,8 @@ impl IoDevice for OutputPort {
 
 fn main() -> Result<(), BusError> {
     let mut builder = MemoryMapBuilder::new();
-    builder.io_boxed(0x8000..=0x8000, InputPort(Some(b'A')))?;
-    let output = builder.io_boxed(0x8001..=0x8001, OutputPort(0))?;
+    builder.device_boxed(0x8000..=0x8000, InputPort(Some(b'A')))?;
+    let output = builder.device_boxed(0x8001..=0x8001, OutputPort(0))?;
     let mut bus: MemoryMap = builder.build();
 
     // Peek leaves the input available. The next bus read consumes it.

@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
 
 use crate::{
-    BankId, BankSwitchConfig, BusError, DeviceId, IoDevice, MemoryMap, RamId, RomId, RomImage,
+    BankId, BankSwitchConfig, BusDevice, BusError, DeviceId, MemoryMap, RamId, RomId, RomImage,
     map::RegionKind,
     rom::{BankSwitchState, BankedRom, FixedRomView},
 };
@@ -13,12 +13,12 @@ struct PendingRegion {
 }
 
 /// Registers address ranges and validates their configuration before building a map.
-pub struct MemoryMapBuilder<D: IoDevice = Box<dyn IoDevice>> {
+pub struct MemoryMapBuilder<D: BusDevice = Box<dyn BusDevice>> {
     map: MemoryMap<D>,
     regions: BTreeMap<u16, PendingRegion>,
 }
 
-impl<D: IoDevice> fmt::Debug for MemoryMapBuilder<D> {
+impl<D: BusDevice> fmt::Debug for MemoryMapBuilder<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryMapBuilder")
             .field("region_count", &self.regions.len())
@@ -28,13 +28,13 @@ impl<D: IoDevice> fmt::Debug for MemoryMapBuilder<D> {
     }
 }
 
-impl<D: IoDevice> Default for MemoryMapBuilder<D> {
+impl<D: BusDevice> Default for MemoryMapBuilder<D> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<D: IoDevice> MemoryMapBuilder<D> {
+impl<D: BusDevice> MemoryMapBuilder<D> {
     /// Create an empty builder with an open bus value of `0xFF`.
     pub fn new() -> Self {
         Self {
@@ -226,20 +226,39 @@ impl<D: IoDevice> MemoryMapBuilder<D> {
         self.bank_switch(addr..=addr, bank, cfg)
     }
 
-    pub fn io(&mut self, range: RangeInclusive<u16>, device: D) -> Result<DeviceId, BusError> {
-        self.validate_range(&range)?;
-        let id = DeviceId(self.map.devices.len() as u16);
+    /// Register a device without assigning an address range.
+    ///
+    /// Use [`Self::map_device`] for each window. Even unmapped devices
+    /// receive resets and can opt into ticking.
+    ///
+    /// # Panics
+    /// Panics if the builder already holds 65,536 devices.
+    pub fn add_device(&mut self, device: D) -> DeviceId {
+        let id = DeviceId(u16::try_from(self.map.devices.len()).expect("too many bus devices"));
         self.map.devices.push(device);
-        self.register(range, RegionKind::Io(id));
+        id
+    }
+
+    /// Register a device and map it with offset zero at the start of the range.
+    /// The device is registered only if the range is valid.
+    ///
+    /// # Panics
+    /// Panics at the same device limit as [`Self::add_device`].
+    pub fn device(&mut self, range: RangeInclusive<u16>, device: D) -> Result<DeviceId, BusError> {
+        self.validate_range(&range)?;
+        let id = self.add_device(device);
+        self.register(range, RegionKind::Device(id));
         Ok(id)
     }
 
-    /// Map an additional address range to an existing device starting at `base_offset`.
+    /// Map a registered device, passing `base_offset + (address - range.start())`
+    /// to its access methods. Use zero for relative offsets or the range start
+    /// to preserve CPU addresses across multiple windows.
     ///
     /// Regardless of how many ranges reference the device, `reset()` runs once
     /// per device, and `tick()` runs once per call for devices that opt in via
-    /// [`IoDevice::participates_in_tick`].
-    pub fn io_alias(
+    /// [`BusDevice::participates_in_tick`].
+    pub fn map_device(
         &mut self,
         range: RangeInclusive<u16>,
         device: DeviceId,
@@ -256,7 +275,7 @@ impl<D: IoDevice> MemoryMapBuilder<D> {
             });
         }
         let effective_start = (*range.start()).wrapping_sub(base_offset);
-        self.register_with_effective_start(range, effective_start, RegionKind::Io(device));
+        self.register_with_effective_start(range, effective_start, RegionKind::Device(device));
         Ok(self)
     }
 
@@ -343,13 +362,13 @@ fn validate_bank_params(
     Ok(bank_count)
 }
 
-impl MemoryMapBuilder<Box<dyn IoDevice>> {
-    /// Box a peripheral for use in a heterogeneous memory map.
-    pub fn io_boxed(
+impl MemoryMapBuilder<Box<dyn BusDevice>> {
+    /// Box a bus device for use in a heterogeneous memory map.
+    pub fn device_boxed(
         &mut self,
         range: RangeInclusive<u16>,
-        device: impl IoDevice + 'static,
+        device: impl BusDevice + 'static,
     ) -> Result<DeviceId, BusError> {
-        self.io(range, Box::new(device))
+        self.device(range, Box::new(device))
     }
 }

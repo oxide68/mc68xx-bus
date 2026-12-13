@@ -4,7 +4,7 @@
 //!
 //! Run with `cargo run -p mc6809-bus --example static_mmio`.
 
-use mc6809_bus::{BusError, IoDevice, MemoryMap, MemoryMapBuilder, RomImage};
+use mc6809_bus::{BusDevice, BusError, MemoryMap, MemoryMapBuilder, RomImage};
 use mc6809_core::{BusSignals, Clocked, Cpu, Memory};
 
 enum BoardDevice {
@@ -12,7 +12,7 @@ enum BoardDevice {
     Timer { remaining: u64, pending: bool },
 }
 
-impl IoDevice for BoardDevice {
+impl BusDevice for BoardDevice {
     fn read(&mut self, offset: u16) -> u8 {
         let value = self.peek(offset);
         if let Self::Timer { pending, .. } = self {
@@ -89,14 +89,14 @@ fn main() -> Result<(), BusError> {
             0xFFFE..=0xFFFF,
             RomImage::from_bytes(0xC000u16.to_be_bytes()),
         )?;
-    builder.io(
+    builder.device(
         0x8000..=0x8000,
         BoardDevice::Timer {
             remaining: 0,
             pending: false,
         },
     )?;
-    builder.io(0x8001..=0x8001, BoardDevice::DipSwitches(0x5A))?;
+    builder.device(0x8001..=0x8001, BoardDevice::DipSwitches(0x5A))?;
 
     let mut bus = builder.build();
     let mut cpu = Cpu::new();
