@@ -11,14 +11,50 @@ enum Page {
     Unmapped,
     // Wrapping bias translates a CPU address into the packed RAM buffer.
     Ram(u16),
+    MirroredRam(RamMirror),
     // Byte index at the beginning of a complete ROM page.
     FixedRom(u32),
     // Partial pages and views beyond 4 GiB retain a full-width base.
     RomView { index: u16, start: u16 },
     BankedRom { id: BankId, start: u16 },
     BankSwitch(u16),
-    Device { id: DeviceId, start: u16 },
+    Device { id: DeviceId, window: DeviceWindow },
     Mixed(u16),
+}
+
+#[derive(Clone, Copy)]
+struct DeviceWindow {
+    // Linear windows fold the base offset into start and keep all address bits.
+    start: u16,
+    mask: u16,
+}
+
+impl DeviceWindow {
+    #[inline]
+    fn offset(self, addr: u16) -> u16 {
+        addr.wrapping_sub(self.start) & self.mask
+    }
+}
+
+// Only spans that cross a physical wrap need runtime translation.
+#[derive(Clone, Copy)]
+struct RamMirror {
+    base: u16,
+    start: u16,
+    size: u16,
+}
+
+impl RamMirror {
+    #[inline]
+    fn index(self, addr: u16) -> usize {
+        let offset = addr - self.start;
+        let relative = if self.size.is_power_of_two() {
+            offset & (self.size - 1)
+        } else {
+            offset % self.size
+        };
+        usize::from(self.base) + usize::from(relative)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -34,7 +70,7 @@ pub(crate) enum RegionKind {
     FixedRom(u16),
     BankedRom(BankId),
     BankSwitch(u16),
-    Device(DeviceId),
+    Device { id: DeviceId, mask: u16 },
 }
 
 /// A page-dispatched 16-bit address space with optional memory-mapped devices.
@@ -129,9 +165,21 @@ impl<D: BusDevice> MemoryMap<D> {
             let full = lo == 0 && hi == u8::MAX;
             let mapping = match kind {
                 RegionKind::Ram(id) => {
-                    // Non-overlapping RAM ranges occupy at most 64 KiB in total.
-                    let base = self.ram_ranges[usize::from(id.0)].start as u16;
-                    Page::Ram(base.wrapping_sub(start))
+                    let physical = &self.ram_ranges[usize::from(id.0)];
+                    let first = range_start.max(page_start);
+                    let offset = usize::from(first.wrapping_sub(start)) % physical.len();
+                    if offset + usize::from(hi - lo) < physical.len() {
+                        // Linear views and whole mirror pages use the ordinary RAM fast path.
+                        let base = (physical.start + offset) as u16;
+                        Page::Ram(base.wrapping_sub(first))
+                    } else {
+                        // A 64 KiB buffer cannot wrap within this address space.
+                        Page::MirroredRam(RamMirror {
+                            base: physical.start as u16,
+                            start: range_start,
+                            size: physical.len() as u16,
+                        })
+                    }
                 }
                 RegionKind::FixedRom(index) if full => {
                     let base = self.fixed_roms[usize::from(index)].base_offset
@@ -141,7 +189,10 @@ impl<D: BusDevice> MemoryMap<D> {
                 RegionKind::FixedRom(index) => Page::RomView { index, start },
                 RegionKind::BankedRom(id) => Page::BankedRom { id, start },
                 RegionKind::BankSwitch(index) => Page::BankSwitch(index),
-                RegionKind::Device(id) => Page::Device { id, start },
+                RegionKind::Device { id, mask } => Page::Device {
+                    id,
+                    window: DeviceWindow { start, mask },
+                },
             };
             let entry = &mut self.pages[usize::from(page)];
             if full {
@@ -332,8 +383,8 @@ impl<D: BusDevice> MemoryMap<D> {
     #[inline]
     pub fn try_read(&mut self, addr: u16) -> Option<u8> {
         match self.mapping(addr) {
-            Page::Device { id, start } => {
-                Some(self.devices[usize::from(id.0)].read(addr.wrapping_sub(start)))
+            Page::Device { id, window } => {
+                Some(self.devices[usize::from(id.0)].read(window.offset(addr)))
             }
             page => self.peek_mapped(page, addr),
         }
@@ -357,9 +408,10 @@ impl<D: BusDevice> MemoryMap<D> {
         match self.mapping(addr) {
             Page::Unmapped => return false,
             Page::Ram(bias) => self.ram_data[usize::from(addr.wrapping_add(bias))] = value,
+            Page::MirroredRam(mirror) => self.ram_data[mirror.index(addr)] = value,
             Page::BankSwitch(index) => self.write_bank_switch(index, value),
-            Page::Device { id, start } => {
-                self.devices[usize::from(id.0)].write(addr.wrapping_sub(start), value)
+            Page::Device { id, window } => {
+                self.devices[usize::from(id.0)].write(window.offset(addr), value)
             }
             Page::Mixed(_) => unreachable!(),
             Page::FixedRom(_) | Page::RomView { .. } | Page::BankedRom { .. } => {}
@@ -407,6 +459,7 @@ impl<D: BusDevice> MemoryMap<D> {
             Page::Unmapped => return None,
             Page::Mixed(_) => unreachable!(),
             Page::Ram(bias) => self.ram_data[usize::from(addr.wrapping_add(bias))],
+            Page::MirroredRam(mirror) => self.ram_data[mirror.index(addr)],
             Page::FixedRom(base) => self.rom_data[base as usize + usize::from(addr as u8)],
             Page::RomView { index, start } => self.read_rom_view(index, addr - start),
             Page::BankedRom { id, start } => self.read_banked_rom(id, addr - start),
@@ -418,8 +471,8 @@ impl<D: BusDevice> MemoryMap<D> {
                     self.open_bus
                 }
             }
-            Page::Device { id, start } => {
-                self.devices[usize::from(id.0)].peek(addr.wrapping_sub(start))
+            Page::Device { id, window } => {
+                self.devices[usize::from(id.0)].peek(window.offset(addr))
             }
         })
     }
@@ -571,8 +624,8 @@ impl<D: BusDevice> FaultGuard<'_, D> {
                     self.map.open_bus
                 }
             }
-            Page::Device { id, start } => {
-                match self.map.devices[usize::from(id.0)].read_checked(addr.wrapping_sub(start)) {
+            Page::Device { id, window } => {
+                match self.map.devices[usize::from(id.0)].read_checked(window.offset(addr)) {
                     Ok(value) => value,
                     Err(fault) => {
                         self.latch(addr, BusAccess::Read, BusFaultKind::Device { id, fault });
@@ -581,6 +634,7 @@ impl<D: BusDevice> FaultGuard<'_, D> {
                 }
             }
             Page::Ram(bias) => self.map.ram_data[usize::from(addr.wrapping_add(bias))],
+            Page::MirroredRam(mirror) => self.map.ram_data[mirror.index(addr)],
             Page::FixedRom(base) => self.map.rom_data[base as usize + usize::from(addr as u8)],
             Page::RomView { index, start } => self.map.read_rom_view(index, addr - start),
             Page::BankedRom { id, start } => self.map.read_banked_rom(id, addr - start),
@@ -606,10 +660,11 @@ impl<D: BusDevice> FaultGuard<'_, D> {
             Page::Unmapped => self.latch(addr, BusAccess::Write(value), BusFaultKind::Unmapped),
             Page::Mixed(_) => unreachable!(),
             Page::Ram(bias) => self.map.ram_data[usize::from(addr.wrapping_add(bias))] = value,
+            Page::MirroredRam(mirror) => self.map.ram_data[mirror.index(addr)] = value,
             Page::BankSwitch(index) => self.map.write_bank_switch(index, value),
-            Page::Device { id, start } => {
-                if let Err(fault) = self.map.devices[usize::from(id.0)]
-                    .write_checked(addr.wrapping_sub(start), value)
+            Page::Device { id, window } => {
+                if let Err(fault) =
+                    self.map.devices[usize::from(id.0)].write_checked(window.offset(addr), value)
                 {
                     self.latch(
                         addr,

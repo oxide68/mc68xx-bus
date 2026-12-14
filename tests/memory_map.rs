@@ -189,6 +189,7 @@ fn empty_ranges_are_rejected_eagerly_by_every_mapping_method() {
         .unwrap();
     let rom_id = builder.rom(RomImage::from_bytes([0x55]));
     let dev = builder.device(0x10..=0x10, ()).unwrap();
+    let ram = builder.ram(0x20..=0x20).unwrap();
     let mut exhausted = u16::MAX..=u16::MAX;
     assert_eq!(exhausted.next(), Some(u16::MAX));
 
@@ -201,6 +202,10 @@ fn empty_ranges_are_rejected_eagerly_by_every_mapping_method() {
             ));
         };
         is_invalid(builder.ram(range.clone()).err());
+        is_invalid(builder.ram_view(range.clone(), ram, 0).err());
+        is_invalid(builder.mirrored_ram(range.clone(), 1).err());
+        is_invalid(builder.device_mirrored(range.clone(), (), 3).err());
+        is_invalid(builder.map_device_masked(range.clone(), dev, 3).err());
         is_invalid(builder.fixed_rom_view(range.clone(), rom_id, 0).err());
         is_invalid(builder.banked_rom_view(range.clone(), rom_id, 1).err());
         is_invalid(builder.map_device(range.clone(), dev, 0).err());
@@ -1409,6 +1414,14 @@ fn foreign_handles_are_rejected_even_when_the_indices_exist() {
     let image = builder.rom(vec![1].into());
     let bank = builder.banked_rom_view(1..=1, image, 1).unwrap();
     let dev = builder.add_device(());
+    assert!(matches!(
+        builder.ram_view(2..=2, foreign_ram_id(), 0),
+        Err(BusError::InvalidRamId(_))
+    ));
+    assert!(matches!(
+        builder.map_device_masked(2..=2, foreign_device_id(), 3),
+        Err(BusError::InvalidDeviceId(_))
+    ));
     let foreign = foreign_rom_id();
     assert!(
         matches!(builder.fixed_rom_view(2..=2, foreign, 0), Err(BusError::InvalidRomId(id)) if id == foreign)
@@ -1474,4 +1487,166 @@ fn ticking_is_automatic_and_tracks_boxed_device_replacement() {
     *b = Box::new(Timer(2));
     assert_eq!(map.tick_devices(3), BusSignals::IRQ);
     assert_eq!(map.read_word(0), 0x0405);
+}
+
+#[test]
+fn shared_ram_views_follow_host_writes_and_physical_wraps() {
+    let mut builder = MemoryMapBuilder::<()>::new();
+    let prefix = builder.ram(0x5000..=0x5002).unwrap();
+    let id = builder.mirrored_ram(0x10fe..=0x17ff, 513).unwrap();
+    // Offset exceeds the CPU start and the last byte ends exactly at the physical limit.
+    builder.ram_view(0..=0x100, id, 256).unwrap();
+    builder.ram_view(0xffff..=0xffff, id, 512).unwrap();
+    let mut map = builder.build();
+    assert_eq!(map.ram(id).len(), 513);
+    map.ram_mut(id)[256] = 0x33;
+    map.write_word(0x12fe, 0x1234);
+    assert_eq!(map.peek(0x100), 0x12);
+    assert_eq!(map.peek(0x10fe), 0x34);
+    assert_eq!(map.read_word(0xffff), 0x1233);
+    let mut guard = map.fault_guard();
+    guard.write(0x1500, 0xab);
+    assert_eq!(guard.read(0x12ff), 0xab);
+    assert_eq!(guard.peek(0x10fe), 0xab);
+    assert_eq!(guard.into_fault(), None);
+    map.reset();
+    assert_eq!(map.ram(id)[0], 0xab);
+    assert_eq!(map.ram(prefix), &[0; 3]);
+    map.clear_ram();
+    assert_eq!(map.peek(0x1500), 0);
+    assert_eq!(map.read_word(0xffff), 0);
+}
+
+#[test]
+fn ram_mirrors_cover_the_entire_address_space_with_one_physical_buffer() {
+    for size in [1, 4, 255, 256, 2048, 65535, 65536] {
+        let mut builder = MemoryMapBuilder::<()>::new();
+        let id = builder.mirrored_ram(0..=u16::MAX, size).unwrap();
+        let mut map = builder.build();
+        assert_eq!(map.ram(id).len(), size);
+        for (i, byte) in map.ram_mut(id).iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let mut guard = map.fault_guard();
+        for addr in 0..=u16::MAX {
+            assert_eq!(
+                guard.read(addr),
+                (addr as usize % size % 251) as u8,
+                "size {size} at {addr:#06x}"
+            );
+        }
+        assert_eq!(guard.into_fault(), None);
+    }
+}
+
+#[test]
+fn invalid_mirrors_leave_the_builder_usable() {
+    let mut builder = MemoryMapBuilder::<()>::new();
+    for size in [0, 5, usize::MAX] {
+        assert!(matches!(
+            builder.mirrored_ram(0..=3, size),
+            Err(BusError::InvalidRamSize { .. })
+        ));
+    }
+    assert!(matches!(
+        builder.ram_view(0..=3, foreign_ram_id(), 0),
+        Err(BusError::InvalidRamId(_))
+    ));
+    assert!(matches!(
+        builder.map_device_masked(0..=3, foreign_device_id(), 3),
+        Err(BusError::InvalidDeviceId(_))
+    ));
+    let ram = builder.mirrored_ram(0..=3, 2).unwrap();
+    for offset in [1, usize::MAX] {
+        assert!(matches!(
+            builder.ram_view(4..=5, ram, offset),
+            Err(BusError::InvalidRamView { .. })
+        ));
+    }
+    assert!(matches!(
+        builder.device_mirrored(3..=4, (), 1),
+        Err(BusError::Overlap { .. })
+    ));
+    assert!(matches!(
+        builder.ram_view(3..=4, ram, 0),
+        Err(BusError::Overlap { .. })
+    ));
+    builder.ram_view(4..=5, ram, 0).unwrap();
+    let mut map = builder.build();
+    map.write(5, 7);
+    assert_eq!(map.read(1), 7);
+}
+
+#[test]
+fn masked_windows_decode_relative_offsets_and_share_one_device() {
+    let mut builder = MemoryMapBuilder::new();
+    let id = builder
+        .device_mirrored(
+            0x10fe..=0x13ff,
+            Device {
+                active: true,
+                ..Device::default()
+            },
+            3,
+        )
+        .unwrap();
+    builder
+        .map_device_masked(0x2000..=0x21ff, id, 0x105)
+        .unwrap()
+        .map_device_masked(0xff00..=0xffff, id, 0)
+        .unwrap();
+    let mut bus = builder.build();
+    bus.write(0x1201, 0x55);
+    assert_eq!(bus.device(id).last_write, Some((3, 0x55)));
+    assert_eq!(bus.peek(0x1101), 0x55);
+    assert_eq!(bus.device(id).reads, 0);
+    assert_eq!(bus.read(0x13fd), 0x55);
+    assert_eq!(bus.device(id).reads, 1);
+    bus.write(0x21ff, 0xa5);
+    assert_eq!(bus.device(id).last_write, Some((0x105, 0xa5)));
+    assert_eq!(bus.read(0x2105), 0xa5);
+    bus.write(0xffff, 0x77);
+    assert_eq!(bus.read(0x10fe), 0x77);
+    assert_eq!(bus.tick_devices(1), BusSignals::EMPTY);
+    assert_eq!(bus.device(id).samples, 1);
+    bus.reset();
+    assert_eq!(bus.device(id).resets, 1);
+}
+
+#[test]
+fn guarded_mirrors_check_register_permissions_and_report_the_cpu_address() {
+    let mut builder = MemoryMapBuilder::new();
+    let id = builder
+        .device_mirrored(0x8000..=0x81ff, StrictDevice::default(), 1)
+        .unwrap();
+    builder.map_device_masked(0x9001..=0x900f, id, 1).unwrap();
+    let mut bus = builder.build();
+    let mut guard = bus.fault_guard();
+    guard.write(0x81ff, 42);
+    assert_eq!(guard.read(0x900f), 42);
+    assert_eq!(guard.read(0x900e), 0xff);
+    assert_eq!(
+        guard.into_fault(),
+        Some(BusFault {
+            addr: 0x900e,
+            access: BusAccess::Read,
+            kind: BusFaultKind::Device {
+                id,
+                fault: DeviceFault::WriteOnly
+            }
+        })
+    );
+    let mut guard = bus.fault_guard();
+    guard.write(0x8102, 99);
+    assert_eq!(
+        guard.into_fault(),
+        Some(BusFault {
+            addr: 0x8102,
+            access: BusAccess::Write(99),
+            kind: BusFaultKind::Device {
+                id,
+                fault: DeviceFault::ReadOnly
+            }
+        })
+    );
 }

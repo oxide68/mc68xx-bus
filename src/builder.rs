@@ -62,12 +62,76 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
     /// Map a zero-initialized RAM region and return a handle for direct slice access.
     pub fn ram(&mut self, range: RangeInclusive<u16>) -> Result<RamId, BusError> {
         let len = self.validate_range(&range)?;
+        Ok(self.allocate_ram(range, len))
+    }
+
+    /// Repeat a zeroed physical RAM buffer across a CPU window.
+    ///
+    /// The first byte maps to offset zero. Any size from one through the
+    /// window length is valid, including non-powers of two. The last copy
+    /// can be partial. The returned handle exposes only the physical bytes.
+    ///
+    /// ```
+    /// use mc68xx_bus::MemoryMapBuilder;
+    /// let mut builder = MemoryMapBuilder::<()>::new();
+    /// let ram = builder.mirrored_ram(0..=0x1fff, 0x800)?;
+    /// builder.ram_view(0x8000..=0x80ff, ram, 0x700)?;
+    /// let mut bus = builder.build();
+    /// bus.write(0x1fff, 42);
+    /// assert_eq!(bus.read(0x07ff), 42);
+    /// assert_eq!(bus.peek(0x80ff), 42);
+    /// assert_eq!(bus.ram(ram).len(), 0x800);
+    /// # Ok::<(), mc68xx_bus::BusError>(())
+    /// ```
+    pub fn mirrored_ram(
+        &mut self,
+        range: RangeInclusive<u16>,
+        size: usize,
+    ) -> Result<RamId, BusError> {
+        let window_size = self.validate_range(&range)?;
+        if size == 0 || size > window_size {
+            return Err(BusError::InvalidRamSize { size, window_size });
+        }
+        Ok(self.allocate_ram(range, size))
+    }
+
+    fn allocate_ram(&mut self, range: RangeInclusive<u16>, size: usize) -> RamId {
         let id = RamId(self.map.ram_ranges.len() as u16, self.map.id);
         let start = self.ram_data.len();
-        self.ram_data.resize(start + len, 0);
-        self.map.ram_ranges.push(start..start + len);
+        self.ram_data.resize(start + size, 0);
+        self.map.ram_ranges.push(start..start + size);
         self.register(range, RegionKind::Ram(id));
-        Ok(id)
+        id
+    }
+
+    /// Map another window into existing RAM, starting at physical byte `offset`.
+    /// The whole view must fit without wrapping, even for mirrored RAM.
+    pub fn ram_view(
+        &mut self,
+        range: RangeInclusive<u16>,
+        ram: RamId,
+        offset: usize,
+    ) -> Result<&mut Self, BusError> {
+        let window_size = self.validate_range(&range)?;
+        let physical = ram
+            .index(self.map.id)
+            .and_then(|i| self.map.ram_ranges.get(i))
+            .ok_or(BusError::InvalidRamId(ram))?;
+        let ram_size = physical.len();
+        if offset
+            .checked_add(window_size)
+            .is_none_or(|end| end > ram_size)
+        {
+            return Err(BusError::InvalidRamView {
+                ram_size,
+                offset,
+                window_size,
+            });
+        }
+        // Every validated view has at least one byte, so offset fits in u16.
+        let start = range.start().wrapping_sub(offset as u16);
+        self.register_with_effective_start(range, start, RegionKind::Ram(ram));
+        Ok(self)
     }
 
     /// Register a ROM image once so it can be shared by fixed and banked views.
@@ -279,9 +343,24 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
     /// # Panics
     /// Panics at the same device limit as [`Self::add_device`].
     pub fn device(&mut self, range: RangeInclusive<u16>, device: D) -> Result<DeviceId, BusError> {
+        self.device_mirrored(range, device, u16::MAX)
+    }
+
+    /// Register a device and mask its window-relative offsets.
+    /// For example, mask `3` repeats four registers throughout the window.
+    /// See [`Self::map_device_masked`] to reuse a registered device.
+    ///
+    /// # Panics
+    /// Panics at the same device limit as [`Self::add_device`].
+    pub fn device_mirrored(
+        &mut self,
+        range: RangeInclusive<u16>,
+        device: D,
+        mask: u16,
+    ) -> Result<DeviceId, BusError> {
         self.validate_range(&range)?;
         let id = self.add_device(device);
-        self.register(range, RegionKind::Device(id));
+        self.register(range, RegionKind::Device { id, mask });
         Ok(id)
     }
 
@@ -298,6 +377,30 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         device: DeviceId,
         base_offset: u16,
     ) -> Result<&mut Self, BusError> {
+        self.device_window(range, device, base_offset, u16::MAX)
+    }
+
+    /// Map a registered device at offset `(address - range.start()) & mask`.
+    ///
+    /// Zero selects a single register throughout the window. Sparse masks
+    /// preserve the selected bits in place. Each window can decode different
+    /// address lines without duplicating device state, resets or ticks.
+    pub fn map_device_masked(
+        &mut self,
+        range: RangeInclusive<u16>,
+        device: DeviceId,
+        mask: u16,
+    ) -> Result<&mut Self, BusError> {
+        self.device_window(range, device, 0, mask)
+    }
+
+    fn device_window(
+        &mut self,
+        range: RangeInclusive<u16>,
+        device: DeviceId,
+        base_offset: u16,
+        mask: u16,
+    ) -> Result<&mut Self, BusError> {
         let window_size = self.validate_range(&range)?;
         if device
             .index(self.map.id)
@@ -312,7 +415,11 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
             });
         }
         let effective_start = (*range.start()).wrapping_sub(base_offset);
-        self.register_with_effective_start(range, effective_start, RegionKind::Device(device));
+        self.register_with_effective_start(
+            range,
+            effective_start,
+            RegionKind::Device { id: device, mask },
+        );
         Ok(self)
     }
 

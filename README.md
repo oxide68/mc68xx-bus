@@ -23,6 +23,32 @@ builders return an invalid-handle error for a foreign handle and map access
 panics. Release builds normally store only the index, so a foreign handle can
 silently refer to a different resource.
 
+## Mirror RAM and device registers
+
+A board with 2 KiB of RAM can expose four copies across an 8 KiB window.
+All copies and any additional views share the same physical bytes.
+
+```rust
+use mc68xx_bus::{BusError, MemoryMapBuilder};
+
+fn main() -> Result<(), BusError> {
+    let mut builder = MemoryMapBuilder::<()>::new();
+    let ram = builder.mirrored_ram(0x0000..=0x1fff, 0x0800)?;
+    builder.ram_view(0x8000..=0x80ff, ram, 0x0700)?;
+    let mut bus = builder.build();
+    bus.write(0x1fff, 42);
+    assert_eq!(bus.peek(0x07ff), 42);
+    assert_eq!(bus.peek(0x80ff), 42);
+    Ok(())
+}
+```
+
+For four registers repeated across a page, use
+`builder.device_mirrored(0x2000..=0x20ff, device, 0x03)?`. Add another
+window with `builder.map_device_masked(range, id, mask)?`. The device sees
+`(address - window_start) & mask`. A zero mask selects register zero
+throughout the window. Each device ticks and resets once across all aliases.
+
 ## Map a ROM once and expose two windows
 
 This board has 8 KiB of RAM, a switchable 16 KiB window and a fixed window

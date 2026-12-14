@@ -13,7 +13,9 @@ pub enum DeviceFault {
 
 /// A memory-mapped device such as a peripheral, ASIC, or ROM controller.
 ///
-/// Each window has its own offset base set by [`crate::MemoryMapBuilder::map_device`].
+/// Each window can translate offsets with [`crate::MemoryMapBuilder::map_device`]
+/// or mask address bits with [`crate::MemoryMapBuilder::map_device_masked`].
+/// Normal, checked and side-effect-free accesses use the same offsets.
 /// Implement checked accesses to report device-specific failures to [`crate::FaultGuard`].
 pub trait BusDevice {
     /// Read a byte, applying any device side effects.

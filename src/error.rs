@@ -1,6 +1,6 @@
 use std::{error::Error, fmt, io, ops::RangeInclusive};
 
-use crate::{BankId, DeviceId, RomId};
+use crate::{BankId, DeviceId, RamId, RomId};
 
 /// An error loading a ROM image or registering a memory map region.
 #[derive(Debug)]
@@ -12,6 +12,19 @@ pub enum BusError {
     Overlap {
         new_range: RangeInclusive<u16>,
         existing_range: RangeInclusive<u16>,
+    },
+    /// The physical RAM must fit in the window and contain at least one byte.
+    InvalidRamSize {
+        size: usize,
+        window_size: usize,
+    },
+    /// No such RAM index, or a foreign handle detected with debug assertions.
+    InvalidRamId(RamId),
+    /// A view would extend past the physical RAM buffer.
+    InvalidRamView {
+        ram_size: usize,
+        offset: usize,
+        window_size: usize,
     },
     RomSizeMismatch {
         expected: usize,
@@ -64,6 +77,18 @@ impl fmt::Display for BusError {
                 new_range.end(),
                 existing_range.start(),
                 existing_range.end(),
+            ),
+            Self::InvalidRamSize { size, window_size } => {
+                write!(f, "invalid RAM size {size} for a {window_size}-byte window")
+            }
+            Self::InvalidRamId(ram) => write!(f, "unknown RAM handle {ram:?}"),
+            Self::InvalidRamView {
+                ram_size,
+                offset,
+                window_size,
+            } => write!(
+                f,
+                "RAM view offset {offset} with {window_size}-byte window exceeds {ram_size}-byte RAM"
             ),
             Self::RomSizeMismatch { expected, actual } => {
                 write!(f, "expected {expected} ROM bytes, got {actual}")

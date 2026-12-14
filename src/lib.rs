@@ -34,6 +34,32 @@
 //! of zero, an access at `0x8234` selects page `0x82` and reaches offset
 //! `0x4234` within the window. Offsets continue across page boundaries.
 //!
+//! # Mirrored RAM and registers
+//!
+//! [`MemoryMapBuilder::mirrored_ram`] repeats a physical buffer and
+//! [`MemoryMapBuilder::ram_view`] exposes any slice of it at another address.
+//! For devices, specify the address bits decoded within each window.
+//!
+//! ```
+//! use mc68xx_bus::{BusDevice, MemoryMapBuilder};
+//!
+//! struct Ports([u8; 4]);
+//! impl BusDevice for Ports {
+//!     fn read(&mut self, offset: u16) -> u8 { self.peek(offset) }
+//!     fn peek(&self, offset: u16) -> u8 { self.0[offset as usize] }
+//!     fn write(&mut self, offset: u16, value: u8) { self.0[offset as usize] = value; }
+//! }
+//!
+//! let mut builder = MemoryMapBuilder::new();
+//! let ports = builder.device_mirrored(0x2000..=0x20ff, Ports([0; 4]), 3)?;
+//! builder.map_device_masked(0x3000..=0x30ff, ports, 1)?;
+//! let mut bus = builder.build();
+//! bus.write(0x20fd, 42);
+//! assert_eq!(bus.peek(0x2001), 42);
+//! assert_eq!(bus.read(0x3003), 42);
+//! # Ok::<(), mc68xx_bus::BusError>(())
+//! ```
+//!
 //! # Custom memory controllers
 //!
 //! Use [`MemoryMapBuilder::device`] for a single window. For a controller
