@@ -32,15 +32,15 @@ macro_rules! handle {
             }
 
             pub(crate) fn checked_index(self, owner: MapId, len: usize) -> usize {
-                let index = usize::from(self.0);
+                let index = self.index(owner).expect(concat!(
+                    stringify!($name),
+                    " belongs to a different MemoryMap"
+                ));
                 assert!(
                     index < len,
                     concat!(stringify!($name), " is out of bounds for this MemoryMap")
                 );
-                self.index(owner).expect(concat!(
-                    stringify!($name),
-                    " belongs to a different MemoryMap"
-                ))
+                index
             }
         }
     };

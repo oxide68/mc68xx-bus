@@ -272,9 +272,13 @@ impl<D: BusDevice> MemoryMap<D> {
     #[inline]
     pub fn devices_disjoint_mut<const N: usize>(&mut self, ids: [DeviceId; N]) -> [&mut D; N] {
         let indices = ids.map(|id| id.checked_index(self.id, self.devices.len()));
-        self.active_count = None;
         match self.devices.get_disjoint_mut(indices) {
-            Ok(devices) => devices,
+            Ok(devices) => {
+                if N != 0 {
+                    self.active_count = None;
+                }
+                devices
+            }
             Err(std::slice::GetDisjointMutError::IndexOutOfBounds) => {
                 panic!("DeviceId is out of bounds for this MemoryMap")
             }
@@ -620,5 +624,31 @@ impl<D: BusDevice> FaultGuard<'_, D> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::MemoryMapBuilder;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn disjoint_borrow_only_invalidates_tick_cache_when_devices_are_returned() {
+        let mut builder = MemoryMapBuilder::new();
+        let id = builder.add_device(());
+        let mut map = builder.build();
+        let [] = map.devices_disjoint_mut([]);
+        assert_eq!(map.active_count, Some(0));
+
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                map.devices_disjoint_mut([id, id]);
+            }))
+            .is_err()
+        );
+        assert_eq!(map.active_count, Some(0));
+
+        map.devices_disjoint_mut([id]);
+        assert_eq!(map.active_count, None);
     }
 }

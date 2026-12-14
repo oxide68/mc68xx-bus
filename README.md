@@ -14,10 +14,9 @@ core versions through Cargo patches. The bus targets `mc6801-core` 0.2 and
 ## Resource handles
 
 Use `let ram = builder.ram(range)?;` to keep a `RamId` for direct access
-through `bus.ram_mut(ram)`. This replaces `ram_with_id`. Likewise,
-`fixed_rom` returns a `RomId` that can be reused for other views. Call these
-methods in separate statements. Configuration methods such as `map_device`
-and `bank_switch` still support chaining.
+through `bus.ram_mut(ram)`. Use the `RomId` returned by `fixed_rom` to map
+additional views of the same image. Configuration methods such as
+`map_device` and `bank_switch` support chaining.
 
 Handles work with their originating map and its clones. With debug assertions,
 builders return an invalid-handle error for a foreign handle and map access

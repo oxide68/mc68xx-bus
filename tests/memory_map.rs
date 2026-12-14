@@ -750,7 +750,14 @@ fn try_access_methods_distinguish_mapped_from_unmapped() {
 }
 
 #[test]
-#[should_panic(expected = "RomId is out of bounds for this MemoryMap")]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "RomId belongs to a different MemoryMap")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "RomId is out of bounds for this MemoryMap")
+)]
 fn rom_panics_on_out_of_bounds_handle() {
     MemoryMapBuilder::<()>::new().build().rom(foreign_rom_id());
 }
@@ -766,7 +773,14 @@ fn foreign_device_id() -> DeviceId {
 }
 
 #[test]
-#[should_panic(expected = "BankId is out of bounds for this MemoryMap")]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "BankId belongs to a different MemoryMap")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "BankId is out of bounds for this MemoryMap")
+)]
 fn active_bank_panics_on_out_of_bounds_handle() {
     MemoryMapBuilder::<()>::new()
         .build()
@@ -774,7 +788,14 @@ fn active_bank_panics_on_out_of_bounds_handle() {
 }
 
 #[test]
-#[should_panic(expected = "BankId is out of bounds for this MemoryMap")]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "BankId belongs to a different MemoryMap")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "BankId is out of bounds for this MemoryMap")
+)]
 fn set_bank_panics_on_out_of_bounds_handle() {
     MemoryMapBuilder::<()>::new()
         .build()
@@ -782,7 +803,14 @@ fn set_bank_panics_on_out_of_bounds_handle() {
 }
 
 #[test]
-#[should_panic(expected = "BankId is out of bounds for this MemoryMap")]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "BankId belongs to a different MemoryMap")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "BankId is out of bounds for this MemoryMap")
+)]
 fn bank_count_panics_on_out_of_bounds_handle() {
     MemoryMapBuilder::<()>::new()
         .build()
@@ -790,7 +818,14 @@ fn bank_count_panics_on_out_of_bounds_handle() {
 }
 
 #[test]
-#[should_panic(expected = "DeviceId is out of bounds for this MemoryMap")]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "DeviceId belongs to a different MemoryMap")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "DeviceId is out of bounds for this MemoryMap")
+)]
 fn device_panics_on_out_of_bounds_handle() {
     MemoryMapBuilder::<()>::new()
         .build()
@@ -798,7 +833,14 @@ fn device_panics_on_out_of_bounds_handle() {
 }
 
 #[test]
-#[should_panic(expected = "DeviceId is out of bounds for this MemoryMap")]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "DeviceId belongs to a different MemoryMap")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "DeviceId is out of bounds for this MemoryMap")
+)]
 fn device_mut_panics_on_out_of_bounds_handle() {
     MemoryMapBuilder::<()>::new()
         .build()
@@ -806,13 +848,27 @@ fn device_mut_panics_on_out_of_bounds_handle() {
 }
 
 #[test]
-#[should_panic(expected = "RamId is out of bounds for this MemoryMap")]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "RamId belongs to a different MemoryMap")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "RamId is out of bounds for this MemoryMap")
+)]
 fn ram_panics_on_out_of_bounds_handle() {
     MemoryMapBuilder::<()>::new().build().ram(foreign_ram_id());
 }
 
 #[test]
-#[should_panic(expected = "RamId is out of bounds for this MemoryMap")]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "RamId belongs to a different MemoryMap")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "RamId is out of bounds for this MemoryMap")
+)]
 fn ram_mut_panics_on_out_of_bounds_handle() {
     MemoryMapBuilder::<()>::new()
         .build()
@@ -1212,7 +1268,14 @@ fn devices_disjoint_mut_borrows_distinct_devices_in_requested_order() {
 }
 
 #[test]
-#[should_panic(expected = "DeviceId is out of bounds for this MemoryMap")]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "DeviceId belongs to a different MemoryMap")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "DeviceId is out of bounds for this MemoryMap")
+)]
 fn devices_disjoint_mut_panics_on_out_of_bounds_handle() {
     let mut builder = MemoryMapBuilder::<()>::new();
     let valid = builder.device(0x2000..=0x2000, ()).unwrap();
