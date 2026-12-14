@@ -1,12 +1,5 @@
 use crate::BusSignals;
 
-/// Index of a bus device in the map built by the originating builder.
-///
-/// Using this handle with a different map addresses that map's device at the
-/// same index, or panics if the index is out of bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DeviceId(pub(crate) u16);
-
 /// Reason a device rejected a guarded bus access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceFault {
@@ -56,10 +49,12 @@ pub trait BusDevice {
 
     /// Whether this device advances with cycles or can drive CPU pins.
     ///
-    /// The builder samples this once at build time. Devices that return false
-    /// are skipped during ticks and cannot drive pins through the bus.
+    /// Defaults to true. Passive devices can return false to skip all ticks,
+    /// including zero-cycle pin samples. Treat this as a device capability,
+    /// independent of whether a timer is armed or an interrupt is pending.
+    /// The map caches it at build time and refreshes it after mutable host access.
     fn participates_in_tick(&self) -> bool {
-        false
+        true
     }
 
     /// Advance by `cycles` CPU cycles and return the complete pin snapshot.
@@ -72,6 +67,10 @@ pub trait BusDevice {
 }
 
 impl BusDevice for () {
+    fn participates_in_tick(&self) -> bool {
+        false
+    }
+
     fn read(&mut self, _offset: u16) -> u8 {
         0xFF
     }

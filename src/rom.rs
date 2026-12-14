@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::BusError;
+use crate::{BankId, BusError};
 
 /// Owned bytes for a fixed or banked ROM.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,20 +45,6 @@ impl From<Vec<u8>> for RomImage {
         Self::from_bytes(bytes)
     }
 }
-
-/// Index of a ROM image in the map built by the originating builder.
-///
-/// Using this handle with a different map addresses that map's ROM image at the
-/// same index, or panics if the index is out of bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RomId(pub(crate) usize);
-
-/// Index of a banked ROM in the map built by the originating builder.
-///
-/// Using this handle with a different map addresses that map's ROM at the
-/// same index, or panics if the index is out of bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BankId(pub(crate) u16);
 
 /// Configuration for a memory-mapped bank-switch register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

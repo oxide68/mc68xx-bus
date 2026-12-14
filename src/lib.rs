@@ -96,6 +96,8 @@
 mod adapters;
 mod signals;
 pub use signals::BusSignals;
+mod handles;
+pub use handles::{BankId, DeviceId, RamId, RomId};
 mod builder;
 mod device;
 mod error;
@@ -103,7 +105,7 @@ mod map;
 mod rom;
 
 pub use builder::MemoryMapBuilder;
-pub use device::{BusDevice, DeviceFault, DeviceId};
+pub use device::{BusDevice, DeviceFault};
 pub use error::BusError;
-pub use map::{BusAccess, BusFault, BusFaultKind, FaultGuard, MemoryMap, RamId};
-pub use rom::{BankId, BankSwitchConfig, RomId, RomImage};
+pub use map::{BusAccess, BusFault, BusFaultKind, FaultGuard, MemoryMap};
+pub use rom::{BankSwitchConfig, RomImage};

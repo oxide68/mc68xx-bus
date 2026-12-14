@@ -1,7 +1,8 @@
 use std::{fmt, ops::Range};
 
 use crate::{
-    BankId, BusDevice, BusSignals, DeviceFault, DeviceId, RomId,
+    BankId, BusDevice, BusSignals, DeviceFault, DeviceId, RamId, RomId,
+    handles::MapId,
     rom::{BankSwitchState, BankedRom, FixedRomView},
 };
 
@@ -26,13 +27,6 @@ struct SubRegion {
     end: u8,
     mapping: Page,
 }
-
-/// Index of a RAM region in the map built by the originating builder.
-///
-/// Using this handle with a different map addresses that map's RAM region at the
-/// same index, or panics if the index is out of bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RamId(pub(crate) u16);
 
 #[derive(Clone, Copy)]
 pub(crate) enum RegionKind {
@@ -60,6 +54,7 @@ pub(crate) enum RegionKind {
 /// addresses.
 #[derive(Clone)]
 pub struct MemoryMap<D: BusDevice = Box<dyn BusDevice>> {
+    pub(crate) id: MapId,
     pages: [Page; 256],
     sub_pages: Vec<Vec<SubRegion>>,
     pub(crate) ram_data: Box<[u8]>,
@@ -70,7 +65,10 @@ pub struct MemoryMap<D: BusDevice = Box<dyn BusDevice>> {
     pub(crate) banked_roms: Vec<BankedRom>,
     pub(crate) bank_switches: Vec<BankSwitchState>,
     pub(crate) devices: Vec<D>,
-    active_devices: Vec<usize>,
+    // Reserve one slot per device so refreshing after replacement never allocates,
+    // even on cloned maps. None means a host borrow may have changed participation.
+    active_devices: Box<[u16]>,
+    active_count: Option<usize>,
     pub(crate) open_bus: u8,
 }
 
@@ -83,7 +81,15 @@ impl<D: BusDevice> fmt::Debug for MemoryMap<D> {
             .field("banked_rom_regions", &self.banked_roms.len())
             .field("bank_switch_registers", &self.bank_switches.len())
             .field("device_count", &self.devices.len())
-            .field("active_device_count", &self.active_devices.len())
+            .field(
+                "active_device_count",
+                &self.active_count.unwrap_or_else(|| {
+                    self.devices
+                        .iter()
+                        .filter(|d| d.participates_in_tick())
+                        .count()
+                }),
+            )
             .field("open_bus", &format_args!("{:#04x}", self.open_bus))
             .finish_non_exhaustive()
     }
@@ -92,6 +98,7 @@ impl<D: BusDevice> fmt::Debug for MemoryMap<D> {
 impl<D: BusDevice> MemoryMap<D> {
     pub(crate) fn empty() -> Self {
         Self {
+            id: MapId::new(),
             pages: [Page::Unmapped; 256],
             sub_pages: Vec::new(),
             ram_data: Box::new([]),
@@ -102,7 +109,8 @@ impl<D: BusDevice> MemoryMap<D> {
             banked_roms: Vec::new(),
             bank_switches: Vec::new(),
             devices: Vec::new(),
-            active_devices: Vec::new(),
+            active_devices: Box::new([]),
+            active_count: None,
             open_bus: 0xFF,
         }
     }
@@ -159,12 +167,21 @@ impl<D: BusDevice> MemoryMap<D> {
     }
 
     pub(crate) fn cache_active_devices(&mut self) {
-        self.active_devices = self
-            .devices
-            .iter()
-            .enumerate()
-            .filter_map(|(index, device)| device.participates_in_tick().then_some(index))
-            .collect();
+        self.active_devices = vec![0; self.devices.len()].into_boxed_slice();
+        self.refresh_active_devices();
+    }
+
+    fn refresh_active_devices(&mut self) -> usize {
+        let mut count = 0;
+        for (index, device) in self.devices.iter().enumerate() {
+            if device.participates_in_tick() {
+                // add_device limits indices to u16.
+                self.active_devices[count] = index as u16;
+                count += 1;
+            }
+        }
+        self.active_count = Some(count);
+        count
     }
 
     /// Borrow a mapped RAM region's backing slice directly.
@@ -172,13 +189,10 @@ impl<D: BusDevice> MemoryMap<D> {
     /// Useful for saving NVRAM or dumping a known RAM region. For ranges that
     /// may cross into ROM, MMIO, or unmapped space, use [`MemoryMap::peek`].
     ///
-    /// Panics if the handle index is out of bounds.
+    /// Panics on an out-of-bounds index or, with debug assertions, a foreign handle.
     pub fn ram(&self, id: RamId) -> &[u8] {
-        let range = self
-            .ram_ranges
-            .get(usize::from(id.0))
-            .expect("RamId is out of bounds for this MemoryMap")
-            .clone();
+        let index = id.checked_index(self.id, self.ram_ranges.len());
+        let range = self.ram_ranges[index].clone();
         &self.ram_data[range]
     }
 
@@ -188,13 +202,10 @@ impl<D: BusDevice> MemoryMap<D> {
     /// itself remains a host responsibility. [`MemoryMap::reset`] preserves RAM
     /// contents, while [`MemoryMap::clear_ram`] zeroes every RAM region.
     ///
-    /// Panics if the handle index is out of bounds.
+    /// Panics on an out-of-bounds index or, with debug assertions, a foreign handle.
     pub fn ram_mut(&mut self, id: RamId) -> &mut [u8] {
-        let range = self
-            .ram_ranges
-            .get(usize::from(id.0))
-            .expect("RamId is out of bounds for this MemoryMap")
-            .clone();
+        let index = id.checked_index(self.id, self.ram_ranges.len());
+        let range = self.ram_ranges[index].clone();
         &mut self.ram_data[range]
     }
 
@@ -204,73 +215,64 @@ impl<D: BusDevice> MemoryMap<D> {
     /// disassemblers). For CPU-mapped addresses that may cross regions, use
     /// [`MemoryMap::peek`].
     ///
-    /// Panics if the handle index is out of bounds.
+    /// Panics on an out-of-bounds index or, with debug assertions, a foreign handle.
     pub fn rom(&self, id: RomId) -> &[u8] {
-        let range = self
-            .rom_ranges
-            .get(id.0)
-            .expect("RomId is out of bounds for this MemoryMap")
-            .clone();
+        let index = id.checked_index(self.id, self.rom_ranges.len());
+        let range = self.rom_ranges[index].clone();
         &self.rom_data[range]
     }
 
     /// Return the currently selected bank.
     ///
-    /// Panics if the handle index is out of bounds.
+    /// Panics on an out-of-bounds index or, with debug assertions, a foreign handle.
     pub fn active_bank(&self, id: BankId) -> usize {
-        self.banked_roms
-            .get(usize::from(id.0))
-            .expect("BankId is out of bounds for this MemoryMap")
-            .active_bank
+        let index = id.checked_index(self.id, self.banked_roms.len());
+        self.banked_roms[index].active_bank
     }
 
     /// Select a bank modulo the bank count, leaving all switch latches unchanged.
     ///
-    /// Panics if the handle index is out of bounds.
+    /// Panics on an out-of-bounds index or, with debug assertions, a foreign handle.
     pub fn set_bank(&mut self, id: BankId, bank: usize) {
-        self.banked_roms
-            .get_mut(usize::from(id.0))
-            .expect("BankId is out of bounds for this MemoryMap")
-            .set_bank(bank);
+        let index = id.checked_index(self.id, self.banked_roms.len());
+        self.banked_roms[index].set_bank(bank);
     }
 
     /// Return the number of banks in a banked ROM.
     ///
-    /// Panics if the handle index is out of bounds.
+    /// Panics on an out-of-bounds index or, with debug assertions, a foreign handle.
     pub fn bank_count(&self, id: BankId) -> usize {
-        self.banked_roms
-            .get(usize::from(id.0))
-            .expect("BankId is out of bounds for this MemoryMap")
-            .bank_count
+        let index = id.checked_index(self.id, self.banked_roms.len());
+        self.banked_roms[index].bank_count
     }
 
     /// Access a mapped device.
     ///
-    /// Panics if the handle index is out of bounds.
+    /// Panics on an out-of-bounds index or, with debug assertions, a foreign handle.
     #[inline]
     pub fn device(&self, id: DeviceId) -> &D {
-        self.devices
-            .get(usize::from(id.0))
-            .expect("DeviceId is out of bounds for this MemoryMap")
+        let index = id.checked_index(self.id, self.devices.len());
+        &self.devices[index]
     }
 
-    /// Mutate a mapped device while preserving its build-time tick participation.
+    /// Mutate or replace a device. The next tick refreshes device participation.
     ///
-    /// Panics if the handle index is out of bounds.
+    /// Panics on an out-of-bounds index or, with debug assertions, a foreign handle.
     #[inline]
     pub fn device_mut(&mut self, id: DeviceId) -> &mut D {
-        self.devices
-            .get_mut(usize::from(id.0))
-            .expect("DeviceId is out of bounds for this MemoryMap")
+        let index = id.checked_index(self.id, self.devices.len());
+        self.active_count = None;
+        &mut self.devices[index]
     }
 
     /// Mutably borrow multiple distinct mapped devices in the requested order
-    /// while preserving each device's build-time tick participation.
+    /// and refresh participation on the next tick.
     ///
-    /// Panics if any handle index is out of bounds or appears more than once.
+    /// Panics on duplicate or out-of-bounds indices or, with debug assertions, foreign handles.
     #[inline]
     pub fn devices_disjoint_mut<const N: usize>(&mut self, ids: [DeviceId; N]) -> [&mut D; N] {
-        let indices = ids.map(|id| usize::from(id.0));
+        let indices = ids.map(|id| id.checked_index(self.id, self.devices.len()));
+        self.active_count = None;
         match self.devices.get_disjoint_mut(indices) {
             Ok(devices) => devices,
             Err(std::slice::GetDisjointMutError::IndexOutOfBounds) => {
@@ -419,16 +421,19 @@ impl<D: BusDevice> MemoryMap<D> {
     }
 
     #[inline]
+    /// Read with device side effects, returning the open bus value for gaps.
     pub fn read(&mut self, addr: u16) -> u8 {
         self.try_read(addr).unwrap_or(self.open_bus)
     }
 
     #[inline]
+    /// Inspect without side effects, returning the open bus value for gaps.
     pub fn peek(&self, addr: u16) -> u8 {
         self.try_peek(addr).unwrap_or(self.open_bus)
     }
 
     #[inline]
+    /// Write to a mapped target. Gaps and built-in ROM ignore writes.
     pub fn write(&mut self, addr: u16, value: u8) {
         let _ = self.try_write(addr, value);
     }
@@ -445,11 +450,16 @@ impl<D: BusDevice> MemoryMap<D> {
         self.write(addr, hi);
         self.write(addr.wrapping_add(1), lo);
     }
-    /// Advance participating devices once and combine their asserted signals.
+    /// Advance each participating device once and combine its asserted signals.
+    /// Pass zero to sample pins without advancing time. This returns the full
+    /// snapshot, so apply even an empty result to clear previously asserted lines.
     pub fn tick_devices(&mut self, cycles: u64) -> BusSignals {
         let mut signals = BusSignals::EMPTY;
-        for &index in &self.active_devices {
-            signals |= self.devices[index].tick(cycles);
+        let count = self
+            .active_count
+            .unwrap_or_else(|| self.refresh_active_devices());
+        for &index in &self.active_devices[..count] {
+            signals |= self.devices[usize::from(index)].tick(cycles);
         }
         signals
     }
@@ -484,7 +494,8 @@ pub struct BusFault {
 }
 
 /// Step-scoped memory wrapper that latches the first bus fault and suppresses
-/// all subsequent bus effects until consumed via [`FaultGuard::into_fault`].
+/// subsequent reads and writes until dropped or consumed via [`FaultGuard::into_fault`].
+/// Peeks remain available. Earlier bus effects and CPU state are never rolled back.
 pub struct FaultGuard<'a, D: BusDevice = Box<dyn BusDevice>> {
     map: &'a mut MemoryMap<D>,
     fault: Option<BusFault>,

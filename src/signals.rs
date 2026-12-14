@@ -2,6 +2,7 @@
 /// MC6801 ignores FIRQ. MC6809 ignores TIMER_OC and TIMER_OV.
 /// Use the raw snapshot to inspect all lines before conversion.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[must_use = "apply the sampled signals to the CPU or explicitly discard them"]
 pub struct BusSignals(u8);
 
 impl BusSignals {

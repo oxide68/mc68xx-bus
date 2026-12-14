@@ -18,14 +18,13 @@ fn main() -> Result<(), BusError> {
         0xB6, 0x40, 0x00, // LDA $4000 (read from bank 2)
         0xB7, 0x00, 0x00, // STA $0000 (save the byte in RAM)
     ];
-    builder
-        .ram(0x0000..=0x00FF)?
-        .bank_switch(0x8000..=0x800F, bank, BankSwitchConfig::read_write(0x03))?
-        .fixed_rom(0xC000..=0xC00A, RomImage::from_bytes(program))?
-        .fixed_rom(
-            0xFFFE..=0xFFFF,
-            RomImage::from_bytes(0xC000u16.to_be_bytes()),
-        )?;
+    builder.ram(0x0000..=0x00FF)?;
+    builder.bank_switch(0x8000..=0x800F, bank, BankSwitchConfig::read_write(0x03))?;
+    builder.fixed_rom(0xC000..=0xC00A, RomImage::from_bytes(program))?;
+    builder.fixed_rom(
+        0xFFFE..=0xFFFF,
+        RomImage::from_bytes(0xC000u16.to_be_bytes()),
+    )?;
 
     let mut bus = builder.build();
     let mut cpu = Cpu::new();

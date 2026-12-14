@@ -17,6 +17,7 @@ pub enum BusError {
         expected: usize,
         actual: usize,
     },
+    /// No such ROM image index, or a foreign handle detected with debug assertions.
     InvalidRomId(RomId),
     InvalidRomView {
         rom_size: usize,
@@ -32,11 +33,13 @@ pub enum BusError {
         initial_bank: usize,
         bank_count: usize,
     },
+    /// No such banked window index, or a foreign handle detected with debug assertions.
     InvalidBankId(BankId),
     InvalidBankSwitchConfig {
         mask: u8,
         shift: u8,
     },
+    /// No such device index, or a foreign handle detected with debug assertions.
     InvalidDeviceId(DeviceId),
     InvalidDeviceOffset {
         base_offset: u16,

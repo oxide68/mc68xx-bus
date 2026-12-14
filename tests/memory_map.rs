@@ -201,7 +201,6 @@ fn empty_ranges_are_rejected_eagerly_by_every_mapping_method() {
             ));
         };
         is_invalid(builder.ram(range.clone()).err());
-        is_invalid(builder.ram_with_id(range.clone()).err());
         is_invalid(builder.fixed_rom_view(range.clone(), rom_id, 0).err());
         is_invalid(builder.banked_rom_view(range.clone(), rom_id, 1).err());
         is_invalid(builder.map_device(range.clone(), dev, 0).err());
@@ -502,7 +501,7 @@ fn reset_release_fetches_vector_after_the_board_restores_banks() {
     assert_eq!(map.tick_devices(1), BusSignals::EMPTY);
     map.reset();
     cpu.apply_signals(map.tick(0));
-    assert_eq!(cpu.step(&mut map), 4);
+    assert_eq!(cpu.step(&mut map), 6); // MC6809 reset-vector fetch
     assert_eq!(cpu.registers().pc, 0xABCD);
 }
 
@@ -530,8 +529,8 @@ fn rom_image_loads_bytes_and_preserves_io_errors() {
 #[test]
 fn ram_handles_expose_backing_slices_for_host_access() {
     let mut builder = MemoryMapBuilder::<()>::new();
-    let work = builder.ram_with_id(0x0000..=0x0003).unwrap();
-    let nvram = builder.ram_with_id(0x1000..=0x1002).unwrap();
+    let work = builder.ram(0x0000..=0x0003).unwrap();
+    let nvram = builder.ram(0x1000..=0x1002).unwrap();
     let mut map = builder.build();
 
     assert_eq!(map.ram(work), &[0, 0, 0, 0]);
@@ -557,7 +556,7 @@ fn ram_handles_expose_backing_slices_for_host_access() {
 }
 
 fn foreign_ram_id() -> RamId {
-    MemoryMapBuilder::<()>::new().ram_with_id(0..=0).unwrap()
+    MemoryMapBuilder::<()>::new().ram(0..=0).unwrap()
 }
 
 fn foreign_rom_id() -> RomId {
@@ -873,7 +872,7 @@ impl BusDevice for StrictDevice {
 fn fault_guard_latches_first_fault_and_suppresses_later_effects() {
     let mut builder = MemoryMapBuilder::new();
     builder.open_bus(0xE7);
-    let ram = builder.ram_with_id(0x0000..=0x0003).unwrap();
+    let ram = builder.ram(0x0000..=0x0003).unwrap();
     let bank = builder
         .banked_rom(0x4000..=0x4000, RomImage::from_bytes([0x11, 0x22]), 1)
         .unwrap();
@@ -1118,7 +1117,7 @@ fn fault_guard_suppresses_remaining_bus_effects_mid_cpu_step() {
     let mut builder = MemoryMapBuilder::<()>::new();
     // $0000 is RAM; $FFFF is unmapped. `STD $FFFF` writes A to $FFFF (faults)
     // and then attempts to write B to $0000, which must be suppressed.
-    let ram = builder.ram_with_id(0x0000..=0x0001).unwrap();
+    let ram = builder.ram(0x0000..=0x0001).unwrap();
     builder
         .fixed_rom(0x1000..=0x1002, RomImage::from_bytes([0xFD, 0xFF, 0xFF])) // STD $FFFF
         .unwrap();
@@ -1283,8 +1282,8 @@ fn mc6809_routes_firq_and_ignores_timer_lines() {
 fn packed_regions_keep_offsets_across_partial_and_full_pages() {
     let mut builder = MemoryMapBuilder::<()>::new();
     // Registration order differs from address order. A word at the top of RAM wraps into a different region.
-    let high = builder.ram_with_id(0xfffd..=0xffff).unwrap();
-    let low = builder.ram_with_id(0..=0x100).unwrap();
+    let high = builder.ram(0xfffd..=0xffff).unwrap();
+    let low = builder.ram(0..=0x100).unwrap();
     builder
         .fixed_rom(0x101..=0x103, vec![1, 2, 3].into())
         .unwrap();
@@ -1316,4 +1315,100 @@ fn packed_regions_keep_offsets_across_partial_and_full_pages() {
         }
         assert_eq!(guard.fault(), None);
     }
+}
+
+#[test]
+fn registered_resources_are_accessible_on_clones() {
+    let mut builder = MemoryMapBuilder::<()>::new();
+    let ram: RamId = builder.ram(0..=1).unwrap();
+    let rom: RomId = builder.fixed_rom(2..=3, vec![7, 9].into()).unwrap();
+    builder.fixed_rom_view(4..=4, rom, 1).unwrap();
+    let bank = builder.banked_rom_view(5..=5, rom, 1).unwrap();
+    let dev = builder.add_device(());
+    let original = builder.build();
+    let mut copy = original.clone();
+    copy.ram_mut(ram)[0] = 1;
+    copy.set_bank(bank, 1);
+    assert_eq!(copy.rom(rom), &[7, 9]);
+    assert_eq!(copy.read_word(4), 0x0909);
+    assert_eq!(copy.device(dev), &());
+    assert_eq!(original.ram(ram)[0], 0);
+    assert_eq!(original.active_bank(bank), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn foreign_handles_are_rejected_even_when_the_indices_exist() {
+    use std::panic::catch_unwind;
+
+    let mut builder = MemoryMapBuilder::<()>::new();
+    builder.ram(0..=0).unwrap();
+    let image = builder.rom(vec![1].into());
+    let bank = builder.banked_rom_view(1..=1, image, 1).unwrap();
+    let dev = builder.add_device(());
+    let foreign = foreign_rom_id();
+    assert!(
+        matches!(builder.fixed_rom_view(2..=2, foreign, 0), Err(BusError::InvalidRomId(id)) if id == foreign)
+    );
+    assert!(
+        matches!(builder.banked_rom_view(2..=2, foreign, 1), Err(BusError::InvalidRomId(id)) if id == foreign)
+    );
+    assert!(matches!(
+        builder.bank_switch_at(2, foreign_bank_id(), BankSwitchConfig::read_write(1)),
+        Err(BusError::InvalidBankId(_))
+    ));
+    assert!(matches!(
+        builder.map_device(2..=2, foreign_device_id(), 0),
+        Err(BusError::InvalidDeviceId(_))
+    ));
+    builder.map_device(2..=2, dev, 0).unwrap();
+    builder
+        .bank_switch_at(3, bank, BankSwitchConfig::read_write(1))
+        .unwrap();
+    let bus = builder.build();
+    assert!(catch_unwind(|| bus.ram(foreign_ram_id())).is_err());
+    assert!(catch_unwind(|| bus.rom(foreign)).is_err());
+    assert!(catch_unwind(|| bus.active_bank(foreign_bank_id())).is_err());
+    assert!(catch_unwind(|| bus.device(foreign_device_id())).is_err());
+    assert!(
+        catch_unwind(|| {
+            bus.clone().devices_disjoint_mut([foreign_device_id()]);
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn ticking_is_automatic_and_tracks_boxed_device_replacement() {
+    struct Timer(u64);
+    impl BusDevice for Timer {
+        fn read(&mut self, offset: u16) -> u8 {
+            self.peek(offset)
+        }
+        fn peek(&self, _: u16) -> u8 {
+            self.0 as u8
+        }
+        fn write(&mut self, _: u16, _: u8) {}
+        fn tick(&mut self, cycles: u64) -> BusSignals {
+            self.0 += cycles;
+            BusSignals::IRQ
+        }
+    }
+
+    let mut builder = MemoryMapBuilder::new();
+    let timer = builder.device_boxed(0..=0, Timer(0)).unwrap();
+    let passive = builder.device_boxed(1..=1, ()).unwrap();
+    let mut map = builder.build();
+    assert_eq!(map.tick_devices(2), BusSignals::IRQ);
+    assert_eq!(map.peek(0), 2);
+    *map.device_mut(timer) = Box::new(Device {
+        pins: BusSignals::NMI,
+        ..Device::default()
+    });
+    assert_eq!(map.tick_devices(0), BusSignals::EMPTY);
+    let [a, b] = map.devices_disjoint_mut([timer, passive]);
+    *a = Box::new(Timer(1));
+    *b = Box::new(Timer(2));
+    assert_eq!(map.tick_devices(3), BusSignals::IRQ);
+    assert_eq!(map.read_word(0), 0x0405);
 }

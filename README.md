@@ -8,10 +8,21 @@ bus access path.
 The crate uses Rust's standard library and has no default dependencies. The
 optional `mc6801` and `mc6809` features implement each core's memory and clock
 interfaces. Both can be enabled together. The oxide68 workspace supplies local
-core versions through Cargo patches. The `mc6809` feature currently requires
-the local core with `Memory::peek`. The examples and CPU integration tests also
-use its single-argument `Cpu::apply_signals`. The crates.io 0.4.0 release lacks
-these APIs.
+core versions through Cargo patches. The bus targets `mc6801-core` 0.2 and
+`mc6809-core` 0.5.
+
+## Resource handles
+
+Use `let ram = builder.ram(range)?;` to keep a `RamId` for direct access
+through `bus.ram_mut(ram)`. This replaces `ram_with_id`. Likewise,
+`fixed_rom` returns a `RomId` that can be reused for other views. Call these
+methods in separate statements. Configuration methods such as `map_device`
+and `bank_switch` still support chaining.
+
+Handles work with their originating map and its clones. With debug assertions,
+builders return an invalid-handle error for a foreign handle and map access
+panics. Release builds normally store only the index, so a foreign handle can
+silently refer to a different resource.
 
 ## Map a ROM once and expose two windows
 
@@ -46,13 +57,17 @@ fn main() -> Result<(), BusError> {
 - Use `MemoryMapBuilder::<()>` for RAM, ROM and simple bank switching.
 - Use a [concrete device enum](examples/static_mmio.rs) for static dispatch
   or [boxed devices](examples/boxed_mmio.rs) to mix independent types.
+- Devices tick by default. Passive devices can return `false` from
+  `participates_in_tick()`. After `device_mut` or `devices_disjoint_mut`,
+  the next tick checks participation again. Apply the signals returned by
+  `tick_devices` to the CPU, including empty snapshots to clear lines.
 - For custom banking, implement `BusDevice`, call `add_device` once and use
   `map_device` for each window. Passing the window's start as the base offset
   preserves the CPU address. The [crate documentation](src/lib.rs) includes
   a three-socket controller.
 - For strict emulation, wrap one CPU step in `bus.fault_guard()`. Inspect
   `into_fault()` afterwards. The first fault suppresses later reads and writes
-  in that scope. Earlier effects remain visible.
+  in that scope. Earlier effects and CPU state changes remain visible.
 
 ## Measuring dispatch
 

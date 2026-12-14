@@ -13,6 +13,12 @@ struct PendingRegion {
 }
 
 /// Registers address ranges and validates their configuration before building a map.
+///
+/// Ranges are inclusive. Empty or overlapping ranges return [`BusError`].
+/// Failed registrations leave the builder unchanged. Creating RAM, ROM, a
+/// banked window or a device returns a handle. Configuring existing resources
+/// returns the builder for chaining. With debug assertions, foreign handles
+/// return the corresponding invalid-handle error even if their index exists.
 pub struct MemoryMapBuilder<D: BusDevice = Box<dyn BusDevice>> {
     map: MemoryMap<D>,
     regions: BTreeMap<u16, PendingRegion>,
@@ -47,20 +53,16 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         }
     }
 
+    /// Set the byte returned by unmapped reads and write-only latches.
     pub fn open_bus(&mut self, value: u8) -> &mut Self {
         self.map.open_bus = value;
         self
     }
 
-    pub fn ram(&mut self, range: RangeInclusive<u16>) -> Result<&mut Self, BusError> {
-        self.ram_with_id(range)?;
-        Ok(self)
-    }
-
     /// Map a zero-initialized RAM region and return a handle for direct slice access.
-    pub fn ram_with_id(&mut self, range: RangeInclusive<u16>) -> Result<RamId, BusError> {
+    pub fn ram(&mut self, range: RangeInclusive<u16>) -> Result<RamId, BusError> {
         let len = self.validate_range(&range)?;
-        let id = RamId(self.map.ram_ranges.len() as u16);
+        let id = RamId(self.map.ram_ranges.len() as u16, self.map.id);
         let start = self.ram_data.len();
         self.ram_data.resize(start + len, 0);
         self.map.ram_ranges.push(start..start + len);
@@ -70,7 +72,7 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
 
     /// Register a ROM image once so it can be shared by fixed and banked views.
     pub fn rom(&mut self, rom: RomImage) -> RomId {
-        let id = RomId(self.map.rom_ranges.len());
+        let id = RomId(self.map.rom_ranges.len(), self.map.id);
         let start = self.rom_data.len();
         if self.rom_data.is_empty() {
             self.rom_data = rom.into_bytes();
@@ -81,11 +83,13 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         id
     }
 
+    /// Register and map an image exactly as long as the range.
+    /// Returns its handle for inspection or additional views.
     pub fn fixed_rom(
         &mut self,
         range: RangeInclusive<u16>,
         rom: RomImage,
-    ) -> Result<&mut Self, BusError> {
+    ) -> Result<RomId, BusError> {
         let expected = self.validate_range(&range)?;
         if rom.len() != expected {
             return Err(BusError::RomSizeMismatch {
@@ -100,7 +104,7 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
             base_offset: rom_base,
         });
         self.register(range, RegionKind::FixedRom(index));
-        Ok(self)
+        Ok(rom_id)
     }
 
     /// Map a fixed window starting at byte `offset` inside a registered ROM image.
@@ -111,7 +115,11 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         offset: usize,
     ) -> Result<&mut Self, BusError> {
         let window_size = self.validate_range(&range)?;
-        let Some(rom_range) = self.map.rom_ranges.get(rom.0).cloned() else {
+        let Some(rom_range) = rom
+            .index(self.map.id)
+            .and_then(|i| self.map.rom_ranges.get(i))
+            .cloned()
+        else {
             return Err(BusError::InvalidRomId(rom));
         };
         let rom_len = rom_range.len();
@@ -155,7 +163,7 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         let bank_count = validate_bank_params(rom.len(), bank_size, window_size, initial_bank)?;
         let rom_id = self.rom(rom);
         let rom_base = self.map.rom_ranges[rom_id.0].start;
-        let id = BankId(self.map.banked_roms.len() as u16);
+        let id = BankId(self.map.banked_roms.len() as u16, self.map.id);
         self.map.banked_roms.push(BankedRom {
             rom_base,
             bank_size,
@@ -187,12 +195,16 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         initial_bank: usize,
     ) -> Result<BankId, BusError> {
         let window_size = self.validate_range(&range)?;
-        let Some(rom_range) = self.map.rom_ranges.get(rom.0).cloned() else {
+        let Some(rom_range) = rom
+            .index(self.map.id)
+            .and_then(|i| self.map.rom_ranges.get(i))
+            .cloned()
+        else {
             return Err(BusError::InvalidRomId(rom));
         };
         let bank_count =
             validate_bank_params(rom_range.len(), bank_size, window_size, initial_bank)?;
-        let id = BankId(self.map.banked_roms.len() as u16);
+        let id = BankId(self.map.banked_roms.len() as u16, self.map.id);
         self.map.banked_roms.push(BankedRom {
             rom_base: rom_range.start,
             bank_size,
@@ -213,7 +225,10 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         cfg: BankSwitchConfig,
     ) -> Result<&mut Self, BusError> {
         self.validate_range(&range)?;
-        if usize::from(bank.0) >= self.map.banked_roms.len() {
+        if bank
+            .index(self.map.id)
+            .is_none_or(|i| i >= self.map.banked_roms.len())
+        {
             return Err(BusError::InvalidBankId(bank));
         }
         if cfg.shift >= 8 || cfg.mask >> cfg.shift == 0 {
@@ -245,12 +260,15 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
     /// Register a device without assigning an address range.
     ///
     /// Use [`Self::map_device`] for each window. Even unmapped devices
-    /// receive resets and can opt into ticking.
+    /// receive resets and tick unless they opt out.
     ///
     /// # Panics
     /// Panics if the builder already holds 65,536 devices.
     pub fn add_device(&mut self, device: D) -> DeviceId {
-        let id = DeviceId(u16::try_from(self.map.devices.len()).expect("too many bus devices"));
+        let id = DeviceId(
+            u16::try_from(self.map.devices.len()).expect("too many bus devices"),
+            self.map.id,
+        );
         self.map.devices.push(device);
         id
     }
@@ -272,7 +290,7 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
     /// to preserve CPU addresses across multiple windows.
     ///
     /// Regardless of how many ranges reference the device, `reset()` runs once
-    /// per device, and `tick()` runs once per call for devices that opt in via
+    /// per device, and `tick()` runs once per call unless the device opts out via
     /// [`BusDevice::participates_in_tick`].
     pub fn map_device(
         &mut self,
@@ -281,7 +299,10 @@ impl<D: BusDevice> MemoryMapBuilder<D> {
         base_offset: u16,
     ) -> Result<&mut Self, BusError> {
         let window_size = self.validate_range(&range)?;
-        if usize::from(device.0) >= self.map.devices.len() {
+        if device
+            .index(self.map.id)
+            .is_none_or(|i| i >= self.map.devices.len())
+        {
             return Err(BusError::InvalidDeviceId(device));
         }
         if usize::from(base_offset) + window_size > usize::from(u16::MAX) + 1 {

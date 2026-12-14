@@ -78,18 +78,17 @@ fn main() -> Result<(), BusError> {
         0x3B, // RTI
     ];
     let mut builder = MemoryMapBuilder::new();
-    builder
-        .ram(0x0100..=0x01FF)?
-        .fixed_rom(0xC000..=0xC00D, RomImage::from_bytes(main_program))?
-        .fixed_rom(0xC100..=0xC103, RomImage::from_bytes(irq_handler))?
-        .fixed_rom(
-            0xFFF8..=0xFFF9,
-            RomImage::from_bytes(0xC100u16.to_be_bytes()),
-        )?
-        .fixed_rom(
-            0xFFFE..=0xFFFF,
-            RomImage::from_bytes(0xC000u16.to_be_bytes()),
-        )?;
+    builder.ram(0x0100..=0x01FF)?;
+    builder.fixed_rom(0xC000..=0xC00D, RomImage::from_bytes(main_program))?;
+    builder.fixed_rom(0xC100..=0xC103, RomImage::from_bytes(irq_handler))?;
+    builder.fixed_rom(
+        0xFFF8..=0xFFF9,
+        RomImage::from_bytes(0xC100u16.to_be_bytes()),
+    )?;
+    builder.fixed_rom(
+        0xFFFE..=0xFFFF,
+        RomImage::from_bytes(0xC000u16.to_be_bytes()),
+    )?;
     builder.device(
         0x8000..=0x8000,
         BoardDevice::Timer {
