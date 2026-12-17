@@ -5,11 +5,24 @@ overlaps once. The running board can read, write, inspect memory without side
 effects, switch ROM banks, and sample device signals without allocating in the
 bus access path.
 
-The crate uses Rust's standard library and has no default dependencies. The
-optional `mc6801` and `mc6809` features implement each core's memory and clock
-interfaces. Both can be enabled together. The oxide68 workspace supplies local
-core versions through Cargo patches. The bus targets `mc6801-core` 0.2 and
-`mc6809-core` 0.5.
+The crate uses Rust's standard library and has no default dependencies. Enable
+`mc6801` for `mc6801-core` 0.2 or `mc6809` for `mc6809-core` 0.5. Each feature
+implements the core's `Memory` and `Clocked` traits for `MemoryMap`. Both
+features can be enabled together.
+
+## Running an MC6801
+
+Add the CPU and enable its bus adapter in your project's `Cargo.toml`.
+
+```toml
+[dependencies]
+mc6801-core = "0.2"
+mc68xx-bus = { version = "0.1", features = ["mc6801"] }
+```
+
+From the bus crate, run `cargo run --features mc6801 --example mc6801`.
+The [example](examples/mc6801.rs) boots from a ROM reset vector, executes
+two instructions and checks the 16-bit value stored in RAM.
 
 ## Resource handles
 
@@ -108,3 +121,8 @@ an entire page needs no range search. Partial or shared pages scan just
 their own ranges. Any byte boundary is valid. RAM regions share a buffer,
 and ROM images share another. Registering additional images can copy bytes
 during construction. Multiple views into a registered image share its data.
+
+## License
+
+Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). See
+[NOTICE](NOTICE) for attribution details.

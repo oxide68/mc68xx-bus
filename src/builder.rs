@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The oxide68 Contributors
+
 use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
 
 use crate::{

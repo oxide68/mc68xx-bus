@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The oxide68 Contributors
+
 /// Asserted board signals. CPU adapters forward supported lines by name.
 /// MC6801 ignores FIRQ. MC6809 ignores TIMER_OC and TIMER_OV.
 /// Use the raw snapshot to inspect all lines before conversion.

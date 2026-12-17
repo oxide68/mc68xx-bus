@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The oxide68 Contributors
+
 //! A 6809 program switches ROM banks and copies a byte from the selected bank
 //! into RAM. Addresses `0x8000..=0x800F` mirror one bank-select latch. A board
 //! with a single bank-select address can use `bank_switch_at`.

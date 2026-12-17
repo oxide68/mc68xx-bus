@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The oxide68 Contributors
+
 //! Run with cargo bench -p mc68xx-bus --bench dispatch.
 use mc68xx_bus::{BusDevice, MemoryMapBuilder, RomImage};
 use std::{hint::black_box, time::Instant};

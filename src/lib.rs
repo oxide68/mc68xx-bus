@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The oxide68 Contributors
+
 //! A 64 KiB memory map for 8-bit MC68xx boards with RAM, ROM, banking, and MMIO.
 //!
 //! No CPU is required. Enable `mc6801`, `mc6809`, or both for the corresponding
@@ -15,8 +18,7 @@
 //! with zero cycles after resetting it and apply the snapshot so the CPU sees
 //! any reasserted RESET before the vector fetch.
 //!
-//! Run the examples from the oxide68 workspace to use its local core patch.
-//!
+//! - `cargo run -p mc68xx-bus --features mc6801 --example mc6801` copies a 16-bit constant to RAM.
 //! - `cargo run -p mc68xx-bus --features mc6809 --example banked_rom` switches ROM banks from CPU code.
 //! - `cargo run -p mc68xx-bus --features mc6809 --example static_mmio` runs an IRQ timer and DIP switches with enum dispatch.
 //! - `cargo run -p mc68xx-bus --example boxed_mmio` maps different device types with `device_boxed`.

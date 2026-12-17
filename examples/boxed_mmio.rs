@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The oxide68 Contributors
+
 //! Map two different peripheral types on the same bus with `device_boxed`.
 //! Peeking leaves the input byte available. Reading consumes it, and writing
 //! sends a lowercase copy to the output port.

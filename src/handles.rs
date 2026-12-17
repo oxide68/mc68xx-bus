@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The oxide68 Contributors
+
 //! Map clones share an identity. Without debug assertions the tag takes no space.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

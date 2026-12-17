@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The oxide68 Contributors
+
 use mc68xx_bus::BusSignals;
 use mc68xx_bus::{
     BankId, BankSwitchConfig, BusAccess, BusDevice, BusError, BusFault, BusFaultKind, DeviceFault,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The oxide68 Contributors
+
 //! A device enum maps DIP switches and a timer with static dispatch.
 //! The CPU reads the switches, ticks the bus after each instruction, and
 //! acknowledges the timer IRQ by reading its register in the interrupt handler.

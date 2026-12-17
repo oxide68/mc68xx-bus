@@ -1,7 +1,17 @@
 [package]
 name = "mc68xx-bus"
+description = "Configurable 64 KiB memory map, ROM banking, and MMIO bus for Motorola 68xx emulators"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+keywords = ["6809", "6801", "emulator", "motorola", "bus"]
+categories = ["emulators"]
+readme = "README.md"
+repository = "https://github.com/oxide68/mc68xx-bus"
+documentation = "https://docs.rs/mc68xx-bus"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []
@@ -11,6 +21,10 @@ mc6809 = ["dep:mc6809-core"]
 [dependencies]
 mc6801-core = { version = "0.2", optional = true }
 mc6809-core = { version = "0.5", optional = true }
+
+[[example]]
+name = "mc6801"
+required-features = ["mc6801"]
 
 [[example]]
 name = "banked_rom"
